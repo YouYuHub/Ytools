@@ -159,7 +159,7 @@ def is_builtin_tool(tool_name: str) -> bool:
         TODO_TOOL_NAME, ASK_USER_TOOL_NAME,
         WRITE_FILE_NAME, EDIT_FILE_NAME, APPLY_PATCH_NAME, READ_FILE_NAME, SEARCH_FILES_NAME, LIST_FILES_NAME,
         READ_MEDIA_NAME, READ_DOCUMENT_NAME, SUB_AGENT_TOOL_NAME,
-        RUN_COMMAND_NAME, POLL_COMMAND_NAME, STOP_COMMAND_NAME, WRITE_STDIN_NAME,
+        RUN_COMMAND_NAME, POLL_COMMAND_NAME, STOP_COMMAND_NAME, WRITE_STDIN_NAME, LIST_JOBS_NAME,
     )
 
 
@@ -1915,7 +1915,7 @@ def build_read_media_tool_definition() -> dict[str, Any]:
                     "references": {
                         "type": "array",
                         "description": (
-                            "media:// 引用、本地路径或 http(s) 媒体直链；最多 5 个。"
+                            "media:// 引用、本地路径或 http(s) 媒体直链。"
                         ),
                         "items": {"type": "string", "minLength": 1, "maxLength": 8192},
                         "minItems": 1,
@@ -1944,6 +1944,26 @@ def build_read_media_tool_definition() -> dict[str, Any]:
                             "start_time == end_time 表示仅探测元数据（不回传视频数据）"
                         ),
                     },
+                    "frame_times": {
+                        "type": "array",
+                        "items": {"type": "number", "minimum": 0},
+                        "minItems": 1,
+                        "maxItems": file_memory._VIDEO_FRAMES_MAX_COUNT,
+                        "description": (
+                            "本地/会话视频指定时刻取帧（秒，如 [1, 2, 3]）；"
+                            "传此参数即进入帧模式：按时刻抽帧拼图发送，不再切视频片段；"
+                            "与 frame_step 互斥，与 start/end 同时传时忽略区间。"
+                        ),
+                    },
+                    "frame_step": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": (
+                            "本地/会话视频等差步长（秒）：在 start/end 区间内按 "
+                            "start, start+step, … 取帧拼图发送，不再切视频片段；"
+                            "与 frame_times 互斥。"
+                        ),
+                    },
                 },
                 "required": ["references"],
                 "additionalProperties": False,
@@ -1952,13 +1972,28 @@ def build_read_media_tool_definition() -> dict[str, Any]:
     }
 
 
-def _media_injected_key(reference: str, start_time: float | None, end_time: float | None) -> str:
+def _media_injected_key(
+    reference: str,
+    start_time: float | None,
+    end_time: float | None,
+    frame_times: list[float] | None = None,
+    frame_step: float | None = None,
+) -> str:
     """read_media 注入去重键：未指定区间=引用原文；指定区间=引用#start-end。
 
     视频分段续读语义的关键：同一视频引用不同区间是合法的新读取（不命中
     already_injected），相同区间重复读取仍被去重；未指定区间时保持旧键
-    （引用原文），兼容图片/音频与既有行为。
+    （引用原文），兼容图片/音频与既有行为。显式取帧时键带帧参数
+    （引用#frames=...），不同时刻表互不去重。
     """
+    if frame_times is not None or frame_step is not None:
+        if frame_times is not None:
+            spec = "t" + ",".join(f"{float(t):.3f}" for t in sorted(set(float(t) for t in frame_times)))
+        else:
+            spec = f"s{float(frame_step):.3f}"
+        s_text = "" if start_time is None else f"{start_time:.3f}"
+        e_text = "" if end_time is None else f"{end_time:.3f}"
+        return f"{reference}#{s_text}-{e_text}#{spec}"
     if start_time is None and end_time is None:
         return reference
     s_text = "" if start_time is None else f"{start_time:.3f}"
@@ -1966,16 +2001,18 @@ def _media_injected_key(reference: str, start_time: float | None, end_time: floa
     return f"{reference}#{s_text}-{e_text}"
 
 
-def normalize_read_media_args(tool_args: dict[str, Any]) -> tuple[list[str], int | None, str | None, float | None, float | None]:
-    """校验并规整 read_media 参数：references 列表与可选 quality / 区间。
+def normalize_read_media_args(tool_args: dict[str, Any]) -> tuple[list[str], int | None, str | None, float | None, float | None, list[float] | None, float | None]:
+    """校验并规整 read_media 参数：references 列表与可选 quality / 区间 / 取帧。
 
-    返回 (references, quality, error_reason, start_time, end_time)；
+    返回 (references, quality, error_reason, start_time, end_time, frame_times, frame_step)；
     参数非法时 references 为空列表。
     - references：字符串/单元素自动包列表；每项接受 media:// 引用、本地路径
       或 http(s) 直链（仅做前后空白清理与去重，按出现顺序保留）；
     - quality：50-100 整数，非法时返回 error；
     - start_time / end_time：可选秒数（毫秒精度，视频/动图区间读取），
-      非数字或负数返回 error；end < start 返回 error（相等=仅探测元数据）。
+      非数字或负数返回 error；end < start 返回 error（相等=仅探测元数据）；
+    - frame_times / frame_step：可选显式取帧（时刻表/等差步长），互斥，
+      非法时返回 error；帧数上限 file_memory._VIDEO_FRAMES_MAX_COUNT。
     """
     args = tool_args if isinstance(tool_args, dict) else {}
     raw_references = args.get("references")
@@ -1986,11 +2023,11 @@ def normalize_read_media_args(tool_args: dict[str, Any]) -> tuple[list[str], int
     if not isinstance(raw_references, list):
         return [], None, (
             "references 参数无效：需要媒体来源的字符串数组（media:// 引用 / 本地路径 / http(s) 直链）"
-        ), None, None
+        ), None, None, None, None
     references: list[str] = []
     for item in raw_references:
         if not isinstance(item, str):
-            return [], None, "references 每项必须是字符串", None, None
+            return [], None, "references 每项必须是字符串", None, None, None, None
         text = item.strip()
         if not text:
             continue
@@ -1999,12 +2036,12 @@ def normalize_read_media_args(tool_args: dict[str, Any]) -> tuple[list[str], int
     quality = args.get("quality")
     if quality is not None:
         if isinstance(quality, bool) or not isinstance(quality, int):
-            return [], None, f"quality 参数无效: {quality!r}（应为 50-100 的整数）", None, None
+            return [], None, f"quality 参数无效: {quality!r}（应为 50-100 的整数）", None, None, None, None
         if quality < _READ_MEDIA_QUALITY_MIN or quality > _READ_MEDIA_QUALITY_MAX:
             return [], None, (
                 f"quality 参数超出范围: {quality}（允许 {_READ_MEDIA_QUALITY_MIN}-"
                 f"{_READ_MEDIA_QUALITY_MAX}）"
-            ), None, None
+            ), None, None, None, None
     times: list[float | None] = []
     for name in ("start_time", "end_time"):
         raw = args.get(name)
@@ -2012,22 +2049,49 @@ def normalize_read_media_args(tool_args: dict[str, Any]) -> tuple[list[str], int
             times.append(None)
             continue
         if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
-            return [], None, f"{name} 参数无效: {raw!r}（应为秒数，支持毫秒精度）", None, None
+            return [], None, f"{name} 参数无效: {raw!r}（应为秒数，支持毫秒精度）", None, None, None, None
         value = float(raw)
         if value < 0:
-            return [], None, f"{name} 不能为负数: {value}", None, None
+            return [], None, f"{name} 不能为负数: {value}", None, None, None, None
         times.append(value)
     start_time, end_time = times
     if start_time is not None and end_time is not None and end_time < start_time:
         return [], None, (
             f"end_time({end_time}) 小于 start_time({start_time})：请保证 "
             f"start_time <= end_time（相等表示仅探测视频元数据）"
-        ), None, None
+        ), None, None, None, None
+    raw_frame_times = args.get("frame_times")
+    raw_frame_step = args.get("frame_step")
+    if raw_frame_times is not None and raw_frame_step is not None:
+        return [], None, "frame_times 与 frame_step 互斥：请只指定其中一个", None, None, None, None
+    frame_times: list[float] | None = None
+    if raw_frame_times is not None:
+        if not isinstance(raw_frame_times, list) or not raw_frame_times:
+            return [], None, "frame_times 参数无效：需要非空秒数数组，如 [1, 2, 3]", None, None, None, None
+        frame_times = []
+        for item in raw_frame_times:
+            if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
+                return [], None, f"frame_times 参数无效: {item!r}（每项应为秒数）", None, None, None, None
+            if float(item) < 0:
+                return [], None, f"frame_times 不能为负数: {item}", None, None, None, None
+            frame_times.append(float(item))
+        if len(set(frame_times)) > file_memory._VIDEO_FRAMES_MAX_COUNT:
+            return [], None, (
+                f"frame_times 共 {len(set(frame_times))} 个时刻，超过单次上限 "
+                f"{file_memory._VIDEO_FRAMES_MAX_COUNT}；请分批读取"
+            ), None, None, None, None
+    frame_step: float | None = None
+    if raw_frame_step is not None:
+        if isinstance(raw_frame_step, bool) or not isinstance(raw_frame_step, (int, float)) or not math.isfinite(raw_frame_step):
+            return [], None, f"frame_step 参数无效: {raw_frame_step!r}（应为正秒数）", None, None, None, None
+        if float(raw_frame_step) <= 0:
+            return [], None, f"frame_step 必须为正数: {raw_frame_step}", None, None, None, None
+        frame_step = float(raw_frame_step)
     if not references:
         return [], quality, (
             "references 不能为空：请传入媒体来源（media:// 引用 / 本地文件路径 / http(s) 直链）"
-        ), start_time, end_time
-    return references, quality, None, start_time, end_time
+        ), start_time, end_time, frame_times, frame_step
+    return references, quality, None, start_time, end_time, frame_times, frame_step
 
 
 def retire_prior_video_parts(messages: Any) -> int:
@@ -2354,6 +2418,8 @@ def load_any_media_model_part(
     start_time: float | None = None,
     end_time: float | None = None,
     api_type: str | None = None,
+    frame_times: list[float] | None = None,
+    frame_step: float | None = None,
 ) -> dict[str, Any] | None:
     """本地/网络/会话统一媒体加载入口（read_media 数据注入使用）。
 
@@ -2369,6 +2435,8 @@ def load_any_media_model_part(
       路径生效，透传给上游由供应商自行拉取）。
     start_time / end_time：视频与动图 gif 的区间读取秒数（帧吸附、单次
     上限 VIDEO_MAX_READ_SECONDS；start==end 仅探测元数据），透传给加载内核。
+    frame_times / frame_step：视频显式取帧（时刻表/等差步长），仅 media://
+    与本地路径生效；网络直链与之一并拒绝（与区间同口径）。
     成功返回值形态与 load_session_media_model_part 一致，并统一补充来源
     审计信息：source_type（"session" / "network" / "local"）与 source
     （本次调用的原始 reference）；转换成功时附带 converted 元信息。
@@ -2378,6 +2446,7 @@ def load_any_media_model_part(
         info = file_memory.load_session_media_model_part(
             session_id, source, quality=quality,
             start_time=start_time, end_time=end_time,
+            frame_times=frame_times, frame_step=frame_step,
             **({"api_type": api_type} if api_type in {"messages", "responses"} else {}),
         )
         if info is None:
@@ -2386,6 +2455,8 @@ def load_any_media_model_part(
     if source.startswith("http://") or source.startswith("https://"):
         if start_time is not None or end_time is not None:
             return {"error": "网络 URL 不支持时间区间；请下载到本地后读取", "source_type": "network", "source": source}
+        if frame_times is not None or frame_step is not None:
+            return {"error": "网络 URL 不支持指定时刻取帧；请下载到本地后读取", "source_type": "network", "source": source}
         # URL 直传：按扩展名推断 kind/mime；未知扩展名按图片处理。
         name = Path(urlsplit(source).path).name or "remote_media"
         kind = file_memory.media_kind(name) or "image"
@@ -2479,6 +2550,7 @@ def load_any_media_model_part(
         return {"error": f"未找到，可能已删除: {source}", "source_type": "local", "source": source}
     info = file_memory._media_model_part_from_path(
         local_path, quality, start_time=start_time, end_time=end_time,
+        frame_times=frame_times, frame_step=frame_step,
         **({"api_type": api_type} if api_type in {"messages", "responses"} else {}),
     )
     if info is None:
@@ -2570,7 +2642,7 @@ def execute_read_media(
       以 user 多模态部件注入（仅内存）；视频/动图附带 video 元信息块；
     - 每个拒绝项给出 reason（已注入/超限/参数错误/下载或读取失败）。
     """
-    references, quality, arg_error, start_time, end_time = normalize_read_media_args(tool_args)
+    references, quality, arg_error, start_time, end_time, frame_times, frame_step = normalize_read_media_args(tool_args)
     if arg_error:
         return {"ok": False, "error": arg_error, "loaded": [], "skipped": [], "injected_references": []}
     # 模型不支持视觉：拒绝执行并说明原因（切回支持视觉的模型后可正常使用）
@@ -2599,8 +2671,8 @@ def execute_read_media(
         ):
             skipped.append({"reference": reference, "reason": "not_in_current_task"})
             continue
-        # 去重键带区间：同视频引用不同区间是新的读取（分段续读），相同区间才去重
-        injected_key = _media_injected_key(reference, start_time, end_time)
+        # 去重键带区间/帧参数：同视频引用不同区间或不同时刻表是新的读取
+        injected_key = _media_injected_key(reference, start_time, end_time, frame_times, frame_step)
         if injected_key in injected:
             skipped.append({"reference": reference, "reason": "already_injected"})
             continue
@@ -2626,11 +2698,18 @@ def execute_read_media(
                             "message": "当前请求媒体配额已满或不支持此类型；请分轮读取或更换模型"})
             continue
         # 每个引用的去重键在注入时逐项计算（勿复用 allowed 构建循环的旧变量）
-        injected_key = _media_injected_key(reference, start_time, end_time)
+        injected_key = _media_injected_key(reference, start_time, end_time, frame_times, frame_step)
+        # 帧参数仅在指定时传递：兼容旧签名加载桩（无 frame_* 形参时不炸）
+        frame_kwargs: dict[str, Any] = {}
+        if frame_times is not None:
+            frame_kwargs["frame_times"] = frame_times
+        if frame_step is not None:
+            frame_kwargs["frame_step"] = frame_step
         try:
             info = loader(
                 session_id, reference, quality=quality,
                 start_time=start_time, end_time=end_time,
+                **frame_kwargs,
             )
         except file_memory.MediaSendTooLargeError as gate_error:
             # 超过发送/读取上限：明确拒绝（绝不回退注入原始大文件）
@@ -2671,7 +2750,7 @@ def execute_read_media(
             loaded_parts[injected_key] = info
         loaded_items.append({
             "reference": reference,
-            "injected_key": _media_injected_key(reference, start_time, end_time),
+            "injected_key": _media_injected_key(reference, start_time, end_time, frame_times, frame_step),
             "source_type": info.get("source_type"),
             "kind": info.get("kind"),
             "mime": info.get("mime"),
@@ -2681,6 +2760,8 @@ def execute_read_media(
             "quality": info.get("quality"),
             "start_time": start_time,
             "end_time": end_time,
+            "frame_times": frame_times,
+            "frame_step": frame_step,
             "converted": info.get("converted"),
             "video": info.get("video"),
         })
@@ -3396,8 +3477,8 @@ def _find_inline_code(command: str, min_lines: int = 2, start: int = 0,
     定位失败（引号未配对/尾部语法复杂/代码区吞并后续引号段）时跳过该匹配并
     继续向后找，全部不可用才返回 None，由调用方决定拒绝或跳过。
     shell_kind 仅影响尾部 `;` 的接受：PowerShell 里 `;` 是合法语句分隔符，
-    单行代码 + `;` 尾部可安全定界（如 `python -c "print(\"x\")"; echo done`）；
-    多行代码 + `;` 仍拒绝（定界歧义，调用方按跨行意图抛错）；cmd 里 `;`
+    `;` 开头且无引号的尾部可安全定界（如 `python -c "..."; echo done`，
+    多行亦可——候选闭引号必为真闭合，改写时尾部原样保留）；cmd 里 `;`
     不是分隔符，一律不接受（保持既有行为）。
     """
     search_from = start
@@ -3413,8 +3494,9 @@ def _find_inline_code(command: str, min_lines: int = 2, start: int = 0,
         # 判据（实测踩坑后放宽）：remainder 为空、或以空白开头且不含引号、不含 ";"。
         # 例：` 2>&1 | tail -2`（多行代码 + 管道）此前被过严的字符类规则漏判，
         # 导致不改写 → cmd 拆行 → 管道失效且输出混乱。
-        # PowerShell 另接受 `;` 开头的尾部（语句分隔符），但仅限单行代码：多行
-        # 代码 + `;` 定界歧义，仍拒绝（由调用方按跨行意图抛错）。
+        # PowerShell 另接受 `;` 开头的尾部（语句分隔符）：定界无歧义——
+        # 尾部无引号（候选闭引号必为真闭合）+ 代码区无未转义同种引号
+        # （后继检查），改写时尾部原样保留。cmd 里 `;` 不是分隔符，不接受。
         close_index = None
         allow_semicolon = shell_kind in ("powershell", "pwsh")
         for index in range(len(command) - 1, open_index, -1):
@@ -3430,7 +3512,6 @@ def _find_inline_code(command: str, min_lines: int = 2, start: int = 0,
                 break
             if (
                 allow_semicolon
-                and "\n" not in command[open_index + 1: index]
                 and re.match(r"^\s*;[^\"']*$", remainder)
                 and "\n" not in remainder
             ):
@@ -3513,6 +3594,30 @@ def _inline_code_needs_script(code: str, multi_line: bool, shell_kind: str = "cm
     return multi_line or ("%" in code)
 
 
+def _greedy_code_plausible(code: str, interp_token: str, quote: str, shell_kind: str) -> bool:
+    """第三级贪心抽取的合理性校验：排除吞并了 shell 尾部段的误定位。
+
+    Python 系解释器用 ast 解析抽取结果——吞并（如 `print(1)" ; echo "done`）
+    必为 SyntaxError；合法嵌套代码（`print("hi")`）正常通过。
+    node 无廉价校验器：用 `;`+引号启发式（最后一个 `;` 之后还有同种引号
+    即判吞并）。误杀只回退到原生执行/拒绝，不比现状差。
+    """
+    name = Path(interp_token or "").stem.lower().lstrip("&|(").strip()
+    language = "node" if name == "node" else "python"
+    # 先反转义再校验：原始文本含 shell 转义（\" / "" / 反引号），直接解析
+    # 必误杀合法嵌套；反转义口径与写入文件完全一致。
+    restored = _unescape_inline_code(code, shell_kind, quote, language)
+    if language == "python":
+        try:
+            ast.parse(restored)
+        except (SyntaxError, ValueError):
+            return False
+        return True
+    if ";" in restored and quote and quote in restored.rsplit(";", 1)[-1]:
+        return False
+    return True
+
+
 def _locate_inline_code_segment(command: str, start: int = 0, shell_kind: str = "cmd"):
     """定位下一段"需要脚本化"的内联代码，返回定位 dict 或 None。
 
@@ -3570,6 +3675,10 @@ def _locate_inline_code_segment(command: str, start: int = 0, shell_kind: str = 
     # 当闭引号而提前闭合。贪心取“开引号→最后一个同种引号”；仅当最后一个
     # 引号后无实质内容时返回（后面还有命令则不贪心，避免吞并
     # `python -c "A" && echo "done"` 这类后续段）。
+    # 防吞并校验：尾部带引号段落在末尾时（如 `; echo "done"`），rfind 会落进
+    # 尾部段——抽取的“代码”混入 shell 尾巴。Python 用 ast 校验抽取结果（吞并
+    # 必 SyntaxError）；node 无廉价校验器，用 `;`+引号启发式（误杀只回退到
+    # 原生执行，不比现状差）。
     match = _INLINE_CODE_RE.search(command, start)
     if match is not None:
         quote = match.group("quote")
@@ -3579,7 +3688,8 @@ def _locate_inline_code_segment(command: str, start: int = 0, shell_kind: str = 
             code = command[open_index + 1: close_index]
             if (quote in code and not command[close_index + 1:].strip()
                     and len(code) <= _INLINE_SCRIPT_MAX_CHARS
-                    and _inline_code_needs_script(code, "\n" in code, shell_kind, quote)):
+                    and _inline_code_needs_script(code, "\n" in code, shell_kind, quote)
+                    and _greedy_code_plausible(code, match.group("interp"), quote, shell_kind)):
                 return {
                     "interp": match.group("interp").strip().lstrip("&|(").strip(),
                     "flag": match.group("flag"),
@@ -4084,6 +4194,28 @@ def _ps_native_quote_warning(command: str) -> list:
                 "值被吞引号），而脚本解析预检对此无能为力。如执行结果异常，请去掉"
                 "参数中的内嵌双引号，或改用文件传参（如 git commit -F 消息文件）。"
             ]
+    return []
+
+
+def _ps_bom_encoding_warning(command: str) -> list:
+    """BOM 编码告警（只提示不阻断）：命令显式使用了带 BOM 的静态 UTF8 编码。
+
+    `[System.Text.Encoding]::UTF8` 自带 BOM 前缀；把它赋给 $OutputEncoding /
+    控制台编码后，向原生程序的管道/重定向输入会带上 BOM 首字节——下游按
+    无 BOM 读取时首行被污染（实测：`$inp | python game.py` 首行变成
+    `\\ufeff1`，难度选择连拒 7 次后 EOF 退出）。工具 runner 已预置无 BOM
+    UTF-8（$OutputEncoding/[Console]::InputEncoding/OutputEncoding），一般
+    无需手动设置；如需显式指定，请用 `New-Object System.Text.UTF8Encoding($false)`。
+    """
+    if re.search(r"\[\s*System\.Text\.Encoding\s*\]\s*::\s*(UTF8\b|get_UTF8\s*\(\s*\))",
+                 command, re.IGNORECASE):
+        return [
+            "注意：命令使用了 `[System.Text.Encoding]::UTF8`，该静态编码带 BOM："
+            "赋给 $OutputEncoding/控制台编码后，向原生程序的管道输入会带上 BOM "
+            "前缀，可能破坏首行解析（实测 `$inp | python` 首行变成 \\ufeff1 导致 "
+            "7 次拒绝后 EOF 退出）。工具已预置无 BOM UTF-8，一般无需手动设置；"
+            "如需显式指定请用 New-Object System.Text.UTF8Encoding($false)。"
+        ]
     return []
 
 
@@ -5057,6 +5189,8 @@ def _execute_command_impl(command, shell, work_dir, timeout, background, max_out
         guard_notes = guard_notes + quote_notes
         # ⓪b 原生边界告警：只提示不阻断（脚本合法但 PS→exe 传参可能分裂/篡改）
         guard_notes = guard_notes + _ps_native_quote_warning(command)
+        # ⓪c BOM 编码告警：只提示不阻断（静态 UTF8 带 BOM，会污染原生管道首行）
+        guard_notes = guard_notes + _ps_bom_encoding_warning(command)
         command, pipe_notes = _guard_powershell_pipeline(command)
         guard_notes = guard_notes + pipe_notes
     work_text = string_arg({"work_dir": work_dir}, "work_dir").strip()
@@ -5408,6 +5542,34 @@ def try_execute_builtin_command_tool(
             result['next_call'] = {'tool': POLL_COMMAND_NAME, 'arguments': {'job_id': result['job_id']}}
         for key in ('command', 'session_id', 'created_at', 'can_stop'):
             result.pop(key, None)
+        # 终端外部写入补记：进程结束后扫描已跟踪文件，终端改动补记 external 版本。
+        # 只读不抛错；running/未执行跳过；write_stdin（进程继续）与 list_jobs 不触发。
+        if (tool_name in (RUN_COMMAND_NAME, POLL_COMMAND_NAME, STOP_COMMAND_NAME)
+                and isinstance(result, dict)
+                and result.get('success', True) is not False
+                and result.get('status') not in (None, '', 'running')):
+            try:
+                from memory import file_history as _file_history
+                _sid = str(args.get('_session_id') or '')
+                if _sid:
+                    try:
+                        _live = int(args.get('_round_number')) if args.get('_round_number') is not None else None
+                    except (TypeError, ValueError):
+                        _live = None
+                    _sweep = _file_history.resync_external_changes(_sid, live_round=_live)
+                    _recorded = _sweep.get('recorded') or []
+                    if _recorded and isinstance(result.get('message'), str):
+                        _names = [str(p).replace('\\', '/').rsplit('/', 1)[-1] for p in _recorded[:3]]
+                        _more = f'等{len(_recorded)}个' if len(_recorded) > 3 else ''
+                        result['message'] += (
+                            f"\n[文件跟踪] 终端改动了已跟踪文件（{'、'.join(_names)}{_more}），"
+                            "已补记版本链，可在文件变更面板查看"
+                        )
+                        # 前端刷新信号：chat_factory 摘取后映射为 tool_return.file_history_touched，
+                        # 触发文件徽标/轮次改动按钮刷新；模型上下文与 JSONL 不需要它（见排除表）。
+                        result['_file_history_resync'] = {'recorded': len(_recorded)}
+            except Exception:
+                pass
         return result
     except Exception as exc:
         result = {"success": False, "error": str(exc), "tool": tool_name}

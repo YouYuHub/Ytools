@@ -607,3 +607,372 @@ def test_keep_all_skips_broken_entry_isolates_errors(workdir, tmp_path):
     assert skipped.get("reason")  # 带原因说明
     # 正常的 target 仍被批量保留成功
     assert store.total_diff(SESSION, store.file_key(str(target)))["lines_added"] == 0
+
+
+def test_rounds_touched_groups_by_round(workdir):
+    target = workdir["target"]
+    other = target.parent / "other.py"
+    _record(target, "a = 1\n", "a = 2\n", rnd=1)
+    _record(target, "a = 2\n", "a = 3\n", rnd=1)
+    _record(other, "", "x = 1\n", rnd=2)
+    result = store.rounds_touched(SESSION)
+    assert result["rounds"] == [
+        {"round": 1, "files": 1, "changes": 2},
+        {"round": 2, "files": 1, "changes": 1},
+    ]
+
+
+def test_rounds_touched_ignores_zero_round(workdir):
+    target = workdir["target"]
+    _record(target, "a = 1\n", "a = 2\n", rnd=0)
+    assert store.rounds_touched(SESSION) == {"rounds": []}
+
+
+def test_round_diff_aggregates_net_change(workdir):
+    """一轮内多次修改只呈现一段净 diff（轮初→轮末），不是增量拼接。"""
+    target = workdir["target"]
+    _record(target, "a = 1\nb = 2\nc = 3\n", "a = 10\nb = 2\nc = 3\n", rnd=1)
+    _record(target, "a = 10\nb = 2\nc = 3\n", "a = 10\nb = 20\nc = 3\n", rnd=1)
+    _record(target, "a = 10\nb = 20\nc = 3\n", "a = 10\nb = 20\nc = 30\n", rnd=2)
+    result = store.round_diff(SESSION, 1)
+    assert result["round"] == 1
+    assert len(result["files"]) == 1
+    entry = result["files"][0]
+    assert entry["action"] == "update"
+    assert entry["from_v"] == 0 and entry["to_v"] == 2
+    assert entry["versions"] == [1, 2]
+    assert "-a = 1" in entry["diff"] and "+a = 10" in entry["diff"]
+    assert "-b = 2" in entry["diff"] and "+b = 20" in entry["diff"]
+    assert "c = 30" not in entry["diff"]
+    assert entry["lines_added"] == 2 and entry["lines_removed"] == 2
+    assert result["stats"] == {"files": 1, "added": 2, "removed": 2}
+
+
+def test_round_diff_new_file_starts_empty(workdir):
+    other = workdir["target"].parent / "other.py"
+    _record(other, "", "x = 1\n", rnd=2)
+    result = store.round_diff(SESSION, 2)
+    assert len(result["files"]) == 1
+    entry = result["files"][0]
+    assert entry["action"] == "add"
+    assert entry["from_v"] == 0  # 空基线（v0）为起点
+    assert "+x = 1" in entry["diff"]
+
+
+def test_round_diff_empty_round(workdir):
+    target = workdir["target"]
+    _record(target, "a = 1\n", "a = 2\n", rnd=1)
+    result = store.round_diff(SESSION, 5)
+    assert result["round"] == 5
+    assert result["files"] == []
+    assert result["stats"] == {"files": 0, "added": 0, "removed": 0}
+
+
+def test_round_diff_invalid_round(workdir):
+    import pytest as _pytest
+    for bad in (0, -1, "x", None):
+        with _pytest.raises(ValueError):
+            store.round_diff(SESSION, bad)
+
+
+def test_round_diff_net_unchanged_kept(workdir):
+    """轮内改完又改回去：条目保留（与 rounds_touched 口径一致），标 unchanged。"""
+    target = workdir["target"]
+    _record(target, "a = 1\n", "a = 2\n", rnd=1)
+    _record(target, "a = 2\n", "a = 1\n", rnd=1)
+    result = store.round_diff(SESSION, 1)
+    assert len(result["files"]) == 1
+    assert result["files"][0]["diff_skipped"] == "unchanged"
+    assert store.rounds_touched(SESSION)["rounds"] == [
+        {"round": 1, "files": 1, "changes": 2}]
+
+
+def test_round_diff_multi_file_sorted_and_stats(workdir):
+    b_file = workdir["target"].parent / "b.py"
+    a_file = workdir["target"].parent / "a.py"
+    _record(b_file, "", "b = 1\n", rnd=1)
+    _record(a_file, "", "a = 1\na = 2\n", rnd=1)
+    result = store.round_diff(SESSION, 1)
+    assert [item["display_path"] for item in result["files"]] == sorted(
+        item["display_path"] for item in result["files"])
+    assert result["stats"] == {"files": 2, "added": 3, "removed": 0}
+
+
+def _resync_versions(workdir, target=None):
+    target = target or workdir["target"]
+    meta = store._load_meta(SESSION, store.file_key(str(target)))
+    return meta.get("versions") or []
+
+
+def test_resync_noop_when_unchanged(workdir):
+    target = workdir["target"]
+    _record(target, "a = 1\nb = 2\nc = 3\n", "a = 10\nb = 2\nc = 3\n")
+    out = store.resync_external_changes(SESSION)
+    assert out["recorded"] == []
+    assert len(_resync_versions(workdir)) == 2
+    out = store.resync_external_changes(SESSION)
+    assert out["recorded"] == []
+    assert len(_resync_versions(workdir)) == 2
+
+
+def test_save_meta_refreshes_disk_stat(workdir):
+    target = workdir["target"]
+    _record(target, "a = 1\nb = 2\nc = 3\n", "a = 10\nb = 2\nc = 3\n")
+    meta = store._load_meta(SESSION, store.file_key(str(target)))
+    stat = meta.get("disk_stat") or {}
+    assert stat.get("size") == target.stat().st_size
+    assert stat.get("mtime_ns") == target.stat().st_mtime_ns
+
+
+def test_resync_records_terminal_edit(workdir):
+    import time as _time
+
+    target = workdir["target"]
+    _record(target, "a = 1\nb = 2\nc = 3\n", "a = 10\nb = 2\nc = 3\n")
+    _time.sleep(0.02)
+    target.write_bytes(b"a = 10\nb = 20\nc = 3\n")
+    out = store.resync_external_changes(SESSION)
+    assert len(out["recorded"]) == 1
+    versions = _resync_versions(workdir)
+    assert len(versions) == 3
+    assert versions[-1]["role"] == "external"
+    # 无 JSONL 测试环境：回退链上最大轮次
+    assert versions[-1]["round"] == 1
+    content = store.read_content(SESSION, store.file_key(str(target)))
+    assert content["content"] == "a = 10\nb = 20\nc = 3\n"
+    # 再次扫描无重复记录
+    out = store.resync_external_changes(SESSION)
+    assert out["recorded"] == []
+    assert len(_resync_versions(workdir)) == 3
+
+
+def test_resync_heals_preexisting_divergence(workdir):
+    import time as _time
+
+    target = workdir["target"]
+    _record(target, "a = 1\nb = 2\nc = 3\n", "a = 10\nb = 2\nc = 3\n")
+    # 模拟旧链（无 disk_stat）+ 磁盘已分叉：绕开 _save_meta 直接写 meta
+    meta = store._load_meta(SESSION, store.file_key(str(target)))
+    meta.pop("disk_stat", None)
+    store._atomic_write_json(
+        store._meta_path(meta["session_id"], meta["key"]),
+        {k: v for k, v in meta.items() if k != "session_id"})
+    _time.sleep(0.02)
+    target.write_text("a = 10\nb = 99\nc = 3\n", encoding="utf-8")
+    out = store.resync_external_changes(SESSION)
+    assert len(out["recorded"]) == 1
+    assert _resync_versions(workdir)[-1]["role"] == "external"
+
+
+def test_resync_records_deletion(workdir):
+    target = workdir["target"]
+    _record(target, "a = 1\nb = 2\nc = 3\n", "a = 10\nb = 2\nc = 3\n")
+    target.unlink()
+    out = store.resync_external_changes(SESSION)
+    assert len(out["recorded"]) == 1
+    latest = _resync_versions(workdir)[-1]
+    assert latest["role"] == "external"
+    assert latest["exists"] is False
+    # 再次扫描不重复记录删除
+    out = store.resync_external_changes(SESSION)
+    assert out["recorded"] == []
+
+
+def test_resync_skips_undecodable(workdir):
+    import time as _time
+
+    target = workdir["target"]
+    _record(target, "a = 1\nb = 2\nc = 3\n", "a = 10\nb = 2\nc = 3\n")
+    _time.sleep(0.02)
+    target.write_bytes(b"\xff\xfe\x00invalid-binary-\xff" * 100)
+    out = store.resync_external_changes(SESSION)
+    assert out["recorded"] == []
+    assert len(_resync_versions(workdir)) == 2
+
+
+def test_executor_hook_notes_terminal_edit(workdir, monkeypatch):
+    from factory.agent_runtime import builtin_tools as bt
+
+    target = workdir["target"]
+    _record(target, "a = 1\nb = 2\nc = 3\n", "a = 10\nb = 2\nc = 3\n")
+    code = (
+        "import io\n"
+        "p = r'" + str(target).replace("\\", "\\\\") + "'\n"
+        "io.open(p, 'w', encoding='utf-8').write('a = 7\\nb = 2\\nc = 3\\n')\n"
+        "print('wrote')\n"
+    )
+    result = bt.try_execute_builtin_command_tool("run_command", {
+        "command": "python -c \"" + code.replace('"', '\\"') + "\"",
+        "shell": "cmd", "work_dir": str(workdir["root"]),
+        "timeout_seconds": 60, "_session_id": SESSION,
+    })
+    assert "wrote" in result.get("output", "")
+    assert "文件跟踪" in result.get("message", "")
+    assert _resync_versions(workdir)[-1]["role"] == "external"
+
+
+def test_resync_attributes_round_by_mtime(workdir):
+    import datetime as _dt
+    import json as _json
+    import time as _time
+
+    from memory.storage_layout import files_path
+
+    target = workdir["target"]
+    _record(target, "a = 1\nb = 2\nc = 3\n", "a = 10\nb = 2\nc = 3\n", rnd=1)
+    # 伪造两轮 JSONL：round1 早已结束，round2 正在进行
+    session_dir = Path(files_path(store.HISTORY_DIFF_ROOT.parent, SESSION)).parent
+    session_dir.mkdir(parents=True, exist_ok=True)
+    now = _dt.datetime.now()
+    rows = [
+        {"event": "chat_round",
+         "started_at": (now - _dt.timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S"),
+         "ended_at": (now - _dt.timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")},
+        {"event": "chat_round",
+         "started_at": (now - _dt.timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")},
+    ]
+    (session_dir / f"{SESSION}_chat.jsonl").write_text(
+        "\n".join(_json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    # 当前改动 → round 2（live 轮）
+    _time.sleep(0.02)
+    target.write_text("a = 10\nb = 20\nc = 3\n", encoding="utf-8")
+    out = store.resync_external_changes(SESSION)
+    assert len(out["recorded"]) == 1
+    meta = store._load_meta(SESSION, store.file_key(str(target)))
+    assert meta["versions"][-1]["round"] == 2
+    # 回拨 mtime 到 round1 窗口内的旧分叉 → round 1（历史治愈归位）
+    _time.sleep(0.02)
+    target.write_text("a = 10\nb = 30\nc = 3\n", encoding="utf-8")
+    old_ts = (now - _dt.timedelta(hours=1, minutes=30)).timestamp()
+    os.utime(target, (old_ts, old_ts))
+    meta["disk_stat"] = {"mtime_ns": 1, "size": 1}  # 强制失配以触发内容比对
+    store._atomic_write_json(
+        store._meta_path(meta["session_id"], meta["key"]),
+        {k: v for k, v in meta.items() if k != "session_id"})
+    out = store.resync_external_changes(SESSION)
+    assert len(out["recorded"]) == 1
+    meta = store._load_meta(SESSION, store.file_key(str(target)))
+    assert meta["versions"][-1]["round"] == 1
+
+
+def _write_chat_jsonl(workdir, rounds):
+    """伪造 chat.jsonl：rounds=[(started_dt|None, ended_dt|None), ...]，序位即轮次号。"""
+    import datetime as _dt
+    import json as _json
+
+    from memory.storage_layout import files_path
+
+    session_dir = Path(files_path(store.HISTORY_DIFF_ROOT.parent, SESSION)).parent
+    session_dir.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for started, ended in rounds:
+        row = {"event": "chat_round"}
+        if started is not None:
+            row["started_at"] = started.strftime("%Y-%m-%d %H:%M:%S")
+        if ended is not None:
+            row["ended_at"] = ended.strftime("%Y-%m-%d %H:%M:%S")
+        rows.append(row)
+    (session_dir / f"{SESSION}_chat.jsonl").write_text(
+        "\n".join(_json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+
+def test_resync_live_edit_after_last_end_goes_live(workdir):
+    """live 期间新改动（mtime 晚于全部已落盘轮次结束）归 live 轮，不误归上一轮。"""
+    import datetime as _dt
+    import time as _time
+
+    target = workdir["target"]
+    _record(target, "a = 1\n", "a = 2\n", rnd=1)
+    now = _dt.datetime.now()
+    _write_chat_jsonl(workdir, [
+        (now - _dt.timedelta(hours=2), now - _dt.timedelta(hours=1, minutes=30)),
+        (now - _dt.timedelta(hours=1), now - _dt.timedelta(minutes=30)),
+    ])
+    _time.sleep(0.02)
+    target.write_text("a = 3\n", encoding="utf-8")
+    out = store.resync_external_changes(SESSION)
+    assert len(out["recorded"]) == 1
+    assert _resync_versions(workdir)[-1]["round"] == 3
+
+
+def test_resync_honors_injected_live_round_for_regen(workdir):
+    """原地重发 live 轮 < 落盘数+1 时注入轮次优先（mtime 晚于末轮结束也归注入轮）。"""
+    import datetime as _dt
+    import time as _time
+
+    target = workdir["target"]
+    _record(target, "a = 1\n", "a = 2\n", rnd=1)
+    now = _dt.datetime.now()
+    _write_chat_jsonl(workdir, [
+        (now - _dt.timedelta(hours=2), now - _dt.timedelta(hours=1, minutes=30)),
+        (now - _dt.timedelta(hours=1), now - _dt.timedelta(minutes=30)),
+    ])
+    _time.sleep(0.02)
+    target.write_text("a = 3\n", encoding="utf-8")
+    out = store.resync_external_changes(SESSION, live_round=2)
+    assert len(out["recorded"]) == 1
+    assert _resync_versions(workdir)[-1]["round"] == 2
+
+
+def test_resync_ignores_invalid_injected_round(workdir):
+    """非法注入轮次（0/负数/非数字/None）回退“落盘数+1”，不抛错不误归。"""
+    import datetime as _dt
+    import time as _time
+
+    target = workdir["target"]
+    _record(target, "a = 1\n", "a = 2\n", rnd=1)
+    now = _dt.datetime.now()
+    _write_chat_jsonl(workdir, [
+        (now - _dt.timedelta(hours=2), now - _dt.timedelta(hours=1, minutes=30)),
+        (now - _dt.timedelta(hours=1), now - _dt.timedelta(minutes=30)),
+    ])
+    for bad in (0, -1, "x", None):
+        _time.sleep(0.02)
+        target.write_text(f"a = {bad}\n", encoding="utf-8")
+        out = store.resync_external_changes(SESSION, live_round=bad)
+        assert len(out["recorded"]) == 1
+        assert _resync_versions(workdir)[-1]["round"] == 3
+
+
+def test_resync_mtime_inside_landed_span_stays_put(workdir):
+    """mtime 落在已落盘轮次 [开始,结束] 内归该轮（历史分叉归位），注入 live 也不抢。"""
+    import datetime as _dt
+    import time as _time
+
+    target = workdir["target"]
+    _record(target, "a = 1\n", "a = 2\n", rnd=1)
+    now = _dt.datetime.now()
+    _write_chat_jsonl(workdir, [
+        (now - _dt.timedelta(hours=2), now - _dt.timedelta(hours=1, minutes=30)),
+        (now - _dt.timedelta(hours=1), now - _dt.timedelta(minutes=30)),
+    ])
+    _time.sleep(0.02)
+    target.write_text("a = 9\n", encoding="utf-8")
+    old_ts = (now - _dt.timedelta(hours=1, minutes=45)).timestamp()
+    os.utime(target, (old_ts, old_ts))
+    out = store.resync_external_changes(SESSION, live_round=9)
+    assert len(out["recorded"]) == 1
+    assert _resync_versions(workdir)[-1]["round"] == 1
+
+
+def test_executor_hook_flags_resync_and_passes_round(workdir):
+    """执行器挂点：_round_number 透传给 resync，且结果带 _file_history_resync 信号。"""
+    from factory.agent_runtime import builtin_tools as bt
+
+    target = workdir["target"]
+    _record(target, "a = 1\n", "a = 2\n", rnd=1)
+    code = (
+        "import io\n"
+        "p = r'" + str(target).replace("\\", "\\\\") + "'\n"
+        "io.open(p, 'w', encoding='utf-8').write('a = 7\\n')\n"
+        "print('wrote')\n"
+    )
+    result = bt.try_execute_builtin_command_tool("run_command", {
+        "command": "python -c \"" + code.replace('"', '\\"') + "\"",
+        "shell": "cmd", "work_dir": str(workdir["root"]),
+        "timeout_seconds": 60, "_session_id": SESSION, "_round_number": 7,
+    })
+    assert "wrote" in result.get("output", "")
+    assert result.get("_file_history_resync") == {"recorded": 1}
+    # 无 JSONL 测试环境：注入轮次即 live 轮
+    assert _resync_versions(workdir)[-1]["round"] == 7

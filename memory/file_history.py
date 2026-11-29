@@ -347,6 +347,14 @@ def _load_meta(session_id: str, key: str) -> dict[str, Any] | None:
 
 
 def _save_meta(meta: dict[str, Any]) -> None:
+    # 同步磁盘状态快照：工具链路自身写入后，外部补记扫描不再重复读盘比对
+    try:
+        disk_path = Path(str(meta.get("path") or ""))
+        if disk_path.is_absolute():
+            current = _disk_stat_of(disk_path)
+            meta["disk_stat"] = current if current is not None else {"missing": True}
+    except Exception:
+        pass
     payload = {k: v for k, v in meta.items() if k != "session_id"}
     _atomic_write_json(_meta_path(meta["session_id"], meta["key"]), payload)
     _refresh_index(meta)
@@ -844,6 +852,353 @@ def versions_of(session_id: str, key: str) -> list[dict[str, Any]]:
             }
             for item in meta.get("versions") or []
         ]
+
+
+def _round_of(version: dict[str, Any]) -> int:
+    """版本号 round 字段的安全解析（缺失/非法按 0 处理）。"""
+    try:
+        return int(version.get("round") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _iter_metas(session_id: str):
+    """逐个产出 (key, meta)；读不到/损坏的链跳过（只读接口的防御）。"""
+    root = _root_dir(session_id)
+    if not root.exists():
+        return
+    for child in sorted(root.iterdir()):
+        if not child.is_dir() or not re.fullmatch(r'[a-f0-9]{8}', child.name):
+            continue
+        meta = _read_json(child / "meta.json")
+        if not isinstance(meta, dict):
+            continue
+        meta.setdefault("session_id", safe_session_id(session_id))
+        meta.setdefault("key", child.name)
+        yield child.name, meta
+
+
+def _disk_stat_of(path: Path) -> dict[str, Any] | None:
+    """磁盘文件状态快照（mtime_ns/size）；缺失/不可读返回 None。"""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    if not path.is_file():
+        return None
+    return {"mtime_ns": stat.st_mtime_ns, "size": stat.st_size}
+
+
+def _round_windows(session_id: str) -> tuple[list[tuple[int, float, float | None]], int] | None:
+    """会话轮次时间窗：([(轮次号, started_at, ended_at|None)], 已落盘轮数）。
+
+    轮次号 = chat_round 条目序位（与 get_current_round_number 同口径）；
+    started_at 解析失败的条目跳过；ended_at 缺失/非法记 None（视为
+    右端未知，归因时保守按“仍可能覆盖”处理）；文件不可读返回 None。
+    """
+    import datetime as _dt
+
+    try:
+        from memory.storage_layout import files_path, safe_session_id as _safe
+
+        session_dir = Path(files_path(HISTORY_DIFF_ROOT.parent, session_id)).parent
+        chat_file = session_dir / f"{_safe(session_id)}_chat.jsonl"
+        if not chat_file.is_file():
+            return None
+        rounds: list[tuple[int, float, float | None]] = []
+        with chat_file.open("r", encoding="utf-8", errors="ignore") as fp:
+            for line in fp:
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict) or entry.get("event") != "chat_round":
+                    continue
+                number = len(rounds) + 1
+                started = entry.get("started_at")
+                if isinstance(started, str) and started:
+                    try:
+                        stamp = _dt.datetime.strptime(started.strip(), "%Y-%m-%d %H:%M:%S").timestamp()
+                    except ValueError:
+                        try:
+                            stamp = _dt.datetime.fromisoformat(started.strip()).timestamp()
+                        except ValueError:
+                            continue
+                    ended = entry.get("ended_at")
+                    end_stamp: float | None = None
+                    if isinstance(ended, str) and ended.strip():
+                        try:
+                            end_stamp = _dt.datetime.strptime(ended.strip(), "%Y-%m-%d %H:%M:%S").timestamp()
+                        except ValueError:
+                            try:
+                                end_stamp = _dt.datetime.fromisoformat(ended.strip()).timestamp()
+                            except ValueError:
+                                end_stamp = None
+                    rounds.append((number, stamp, end_stamp))
+                else:
+                    rounds.append((number, float("-inf"), None))
+    except Exception:
+        return None
+    return rounds, len(rounds)
+
+
+def _attribute_round_by_mtime(windows: list[tuple[int, float, float | None]], mtime_ns: int | None) -> int | None:
+    """按文件 mtime 归因轮次：mtime 落在哪个已落盘轮次的 [开始, 结束] 区间即归哪轮。
+
+    结束未知（None）的轮次按右端无穷处理（保守归入，不误判到 live）；
+    mtime 晚于全部已落盘轮次结束（= live 期间的新改动）、早于首轮开始
+    或缺失时返回 None，由调用方回退 live 轮次。
+    """
+    if mtime_ns is None:
+        return None
+    try:
+        mtime_s = float(mtime_ns) / 1_000_000_000
+    except (TypeError, ValueError):
+        return None
+    hit: int | None = None
+    for number, started, ended in windows:
+        if started <= mtime_s and (ended is None or mtime_s <= ended):
+            hit = number
+    return hit
+
+
+def resync_external_changes(session_id: str, live_round: int | None = None) -> dict[str, Any]:
+    """终端/外部写入补记：stat 已跟踪文件，变化者补记 external 版本。
+
+    由终端工具执行器在进程结束后调用（单点）：run_command/poll/stop
+    观察到完成态即触发。只处理已跟踪文件（新建文件仍按既有语义在首次
+    工具触碰时入链）；超大/不可解码文件跳过；任何异常内部消化，
+    绝不影响终端工具主流程。
+
+    live_round：执行器注入的当前进行轮次（原地重发时 < 已落盘轮数+1，
+    不能靠“落盘数+1”推导）；非法/缺失时回退“已落盘轮数+1”（无 JSONL
+    时回退链上最大轮次）。
+    """
+    summary: dict[str, Any] = {"checked": 0, "recorded": [], "skipped": []}
+    try:
+        return _resync_external_changes_inner(session_id, summary, live_round=live_round)
+    except Exception:
+        return summary
+
+
+def _resync_external_changes_inner(
+    session_id: str, summary: dict[str, Any], live_round: int | None = None,
+) -> dict[str, Any]:
+    from security.authorization import is_session_registered
+
+    if is_session_registered(session_id) is False:
+        return summary
+    with _session_lock(session_id):
+        pending: list[tuple[str, dict[str, Any], str | None]] = []
+        max_chain_round = 0
+        for _key, meta in _iter_metas(session_id):
+            versions = meta.get("versions") or []
+            if not versions:
+                continue
+            summary["checked"] += 1
+            for item in versions:
+                try:
+                    round_no = int(item.get("round") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if round_no > max_chain_round:
+                    max_chain_round = round_no
+            disk_path = Path(str(meta.get("path") or ""))
+            if not disk_path.is_absolute():
+                continue
+            current = _disk_stat_of(disk_path)
+            known = meta.get("disk_stat")
+            if known is not None and current == {"mtime_ns": known.get("mtime_ns"), "size": known.get("size")} and not known.get("missing"):
+                continue
+            if known is not None and current is None and known.get("missing"):
+                continue
+            latest = versions[-1]
+            if current is None:
+                # 疑似删除：防原子替换竞态，重试一次
+                try:
+                    time.sleep(0.05)
+                except Exception:
+                    pass
+                current = _disk_stat_of(disk_path)
+                if current is not None:
+                    meta["disk_stat"] = current
+                    _save_meta(meta)
+                    continue
+                if not latest.get("exists", True):
+                    meta["disk_stat"] = {"missing": True}
+                    _save_meta(meta)
+                    continue
+                pending.append((meta["key"], meta, None, None))
+                continue
+            if current.get("size", 0) > file_snapshots.MAX_BYTES:
+                meta["disk_stat"] = current
+                _save_meta(meta)
+                summary["skipped"].append(meta.get("display_path") or meta["key"])
+                continue
+            try:
+                # 与工具读盘同口径：字节解码（不翻译换行），换行风格翻转也视为改动
+                disk_text = disk_path.read_bytes().decode(latest.get("encoding") or "utf-8")
+            except (OSError, ValueError, UnicodeDecodeError):
+                meta["disk_stat"] = current
+                _save_meta(meta)
+                summary["skipped"].append(meta.get("display_path") or meta["key"])
+                continue
+            digest = hashlib.sha256(disk_text.encode("utf-8")).hexdigest()[:16]
+            if digest == latest.get("hash"):
+                meta["disk_stat"] = current
+                _save_meta(meta)
+                continue
+            pending.append((meta["key"], meta, disk_text, current.get("mtime_ns")))
+        if not pending:
+            return summary
+        windows = _round_windows(session_id)
+        try:
+            injected = int(live_round) if live_round is not None else 0
+        except (TypeError, ValueError):
+            injected = 0
+        if windows is None:
+            live_no, windows = (injected if injected >= 1 else max_chain_round), []
+        else:
+            live_no, windows = (injected if injected >= 1 else windows[1] + 1), windows[0]
+        for _key, meta, disk_text, mtime_ns in pending:
+            try:
+                versions = meta.get("versions") or []
+                if len(versions) + 1 > _FILE_HISTORY_MAX_VERSIONS:
+                    summary["skipped"].append(meta.get("display_path") or meta["key"])
+                    continue
+                latest = versions[-1]
+                if disk_text is None:
+                    new_text, exists = "", False
+                else:
+                    new_text, exists = disk_text, True
+                # 轮次归因：mtime 落在某已落盘轮次 [开始, 结束] 区间即归该轮
+                # （历史分叉也能回到正确轮次）；mtime 晚于全部已落盘轮次结束
+                # （= live 期间新改动）/早于首轮/缺失时回退 live 轮次
+                round_number = _attribute_round_by_mtime(windows, mtime_ns) or live_no
+                version = _append_version(
+                    meta, new_text, role="external", tool=None,
+                    round_number=int(round_number),
+                    encoding=latest.get("encoding", "utf-8"), eol=latest.get("eol", "LF"),
+                    prev_text=_read_version(meta, latest),
+                    force=(disk_text is None and latest.get("hash") == hashlib.sha256(b"").hexdigest()[:16]),
+                    extra={"exists": exists, "source": "terminal_resync"},
+                )
+                if version is None:
+                    continue
+                _recompute_total(meta)
+                disk_path = Path(str(meta.get("path") or ""))
+                current = _disk_stat_of(disk_path)
+                meta["disk_stat"] = current if current is not None else {"missing": True}
+                _save_meta(meta)
+                summary["recorded"].append(meta.get("display_path") or meta["key"])
+            except Exception:
+                summary["skipped"].append(meta.get("display_path") or meta.get("key"))
+    return summary
+
+
+def rounds_touched(session_id: str) -> dict[str, Any]:
+    """各轮次文件触碰摘要（轮次改动按钮显隐用）：只读 meta，不读正文。
+
+    只统计 role 非 baseline 且 round>=1 的版本（基线只代表起点快照，
+    不代表一次改动；round=0 为未知兜底，不归因到任何轮）。
+    """
+    from security.authorization import is_session_registered
+    if is_session_registered(session_id) is False:
+        return {"rounds": []}
+    touched: dict[int, dict[str, Any]] = {}
+    with _session_lock(session_id):
+        for key, meta in _iter_metas(session_id):
+            seen: set[int] = set()
+            for item in meta.get("versions") or []:
+                if item.get("role") == "baseline":
+                    continue
+                round_no = _round_of(item)
+                if round_no < 1:
+                    continue
+                entry = touched.setdefault(round_no, {"round": round_no, "files": 0, "changes": 0})
+                entry["changes"] += 1
+                if round_no not in seen:
+                    seen.add(round_no)
+                    entry["files"] += 1
+    rounds = sorted(touched.values(), key=lambda item: item["round"])
+    return {"rounds": rounds}
+
+
+def round_diff(session_id: str, round_number: int) -> dict[str, Any]:
+    """第 N 轮文件汇总 diff（只读）：本轮触碰过的每文件各一段净 diff。
+
+    起点 = round<N 的最新版本（与 rollback to_round 同口径；无则按空文件，
+    即本轮新建）；终点 = round==N 的最新非基线版本。一轮内多次修改只呈现
+    净效果；净无变化的文件保留条目（diff_skipped=unchanged，前端显示
+    “内容无变化”），与 rounds_touched 的计数口径一致。
+    """
+    try:
+        wanted = int(round_number)
+    except (TypeError, ValueError):
+        raise ValueError("round 必须为正整数")
+    if wanted < 1:
+        raise ValueError("round 必须为正整数")
+    from security.authorization import is_session_registered
+    if is_session_registered(session_id) is False:
+        return {"round": wanted, "files": [],
+                "stats": {"files": 0, "added": 0, "removed": 0}}
+    files: list[dict[str, Any]] = []
+    with _session_lock(session_id):
+        for key, meta in _iter_metas(session_id):
+            versions = meta.get("versions") or []
+            in_round = [item for item in versions
+                        if _round_of(item) == wanted and item.get("role") != "baseline"]
+            if not in_round:
+                continue
+            before = [item for item in versions
+                      if _round_of(item) < wanted or item.get("v") == 0]
+            # v0 恒为 gen0 基线（首触前快照）：其 round 记的是首触轮次，
+            # 但它是首触轮的正确起点，故恒纳入候选（排首位，只在无其他
+            # 候选时被选中，不影响后续轮次）。
+            start_v = before[-1] if before else None
+            end_v = in_round[-1]
+            display = meta.get("display_path") or key
+            try:
+                old_text = _read_version(meta, start_v) if start_v is not None else ""
+                new_text = _read_version(meta, end_v)
+            except (OSError, ValueError):
+                continue
+            info = _diff_stats(old_text, new_text, display)
+            old_exists = bool(start_v.get("exists", old_text != "")) if start_v is not None else False
+            new_exists = bool(end_v.get("exists", new_text != ""))
+            if not old_exists and new_exists:
+                action = "add"
+            elif old_exists and not new_exists:
+                action = "delete"
+            else:
+                action = "update"
+            files.append({
+                "key": key,
+                "display_path": display,
+                "path": meta.get("path", display),
+                "action": action,
+                "from_v": start_v["v"] if start_v is not None else None,
+                "to_v": end_v["v"],
+                "versions": [item["v"] for item in in_round],
+                "diff": info["diff"],
+                "lines_added": info["lines_added"],
+                "lines_removed": info["lines_removed"],
+                "diff_truncated": info["diff_truncated"],
+                "diff_skipped": info["diff_skipped"],
+            })
+    files.sort(key=lambda item: item["display_path"])
+    return {
+        "round": wanted,
+        "files": files,
+        "stats": {
+            "files": len(files),
+            "added": sum(int(item["lines_added"]) for item in files),
+            "removed": sum(int(item["lines_removed"]) for item in files),
+        },
+    }
 
 
 # ---------------- 写操作：hunk 撤回 / 回退 / 用户保存 / 保留 ----------------

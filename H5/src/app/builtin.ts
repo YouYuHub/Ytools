@@ -268,6 +268,7 @@
 
   function renderAskModal(questions: any): void {
     askQuestions.innerHTML = "";
+    const draft = readAskDraft(questions);
     (Array.isArray(questions) ? questions : []).forEach(function (q: any, index: any) {
       const item = el("div", "ask-question");
       const multi = !!q.multiple;
@@ -309,6 +310,16 @@
         if (custom.value.trim()) clearSelected();
         updateAskSubmitState();
       });
+      // 草稿恢复（关闭未提交后重开）：点选按选项文本回填，自定义输入原样回填
+      const saved = draft && Array.isArray(draft.answers) ? draft.answers[index] : null;
+      if (saved) {
+        if (typeof saved.custom === "string") custom.value = saved.custom;
+        if (Array.isArray(saved.selected) && saved.selected.length) {
+          optionsWrap.querySelectorAll(".ask-option").forEach(function (chip: any) {
+            if (saved.selected.indexOf(chip.textContent) >= 0) chip.classList.add("selected");
+          });
+        }
+      }
       if (optionsWrap.childElementCount) item.appendChild(optionsWrap);
       item.appendChild(custom);
       askQuestions.appendChild(item);
@@ -322,13 +333,14 @@
     supplementInput.className = "ask-custom ask-supplement-input";
     supplementInput.placeholder = "问答之外想补充的内容…（填写后随回答一起发送；留空忽略）";
     supplementInput.setAttribute("aria-label", "补充说明");
+    if (draft && typeof draft.supplement === "string") supplementInput.value = draft.supplement;
     supplement.appendChild(supplementInput);
     askQuestions.appendChild(supplement);
     // 回答附件（可选）：粘贴图片/音视频或按钮选择文件（含文档），缩略图预览，
     // 提交时随回答文本一起发送。暂存挂在 askQuestions 元素上（弹窗级隔离，
-    // 不污染主输入框的 pendingMedia；每次打开重建）。
-    askQuestions._askMedia = [];
-    askQuestions._askDocs = [];
+    // 不污染主输入框的 pendingMedia）；有关闭前的草稿则直接认领其数组。
+    askQuestions._askMedia = draft && Array.isArray(draft.media) ? draft.media.slice() : [];
+    askQuestions._askDocs = draft && Array.isArray(draft.docs) ? draft.docs.slice() : [];
     askQuestions._askPending = 0;
     askQuestions._askQueue = null; // 懒初始化：旧切片桩无 Promise，render 时不碰
     askQuestions._askDisposed = false;
@@ -360,6 +372,8 @@
       askQuestions._askPasteBound = true;
       askQuestions.addEventListener("paste", onAskPaste);
     }
+    // 草稿认领的附件重建缩略图；无附件时跳过（网格刚建本就为空，且手写桩 DOM 无 replaceChildren）
+    if (askMediaList().length || askDocsList().length) renderAskAttachments();
     updateAskSubmitState();
   }
 
@@ -379,11 +393,65 @@
       item.objUrl = "";
     }
   }
-  function clearAskAttachments(): void {
-    askMediaList().forEach(revokeAskObjectUrl);
-    askMediaList().length = 0;
-    askDocsList().length = 0;
-    askQuestions._askPending = 0;
+  // ---------- 提问弹窗作答草稿（关闭未提交时保留，重开恢复；内存级，刷新清空） ----------
+  // key = 打开时的会话 + 题目原文（同一会话同一提问共享草稿；附件数组随草稿转移，
+  // 确认发送后丢弃引用（发送流程接管附件，不 revoke）；超 20 条淘汰最旧并释放
+  // 无其他引用的预览链接。必须位于本区间内：切片单测按源码位置载入。
+  const ASK_DRAFT_LIMIT = 20;
+  function askDraftStore(): any {
+    if (!(askQuestions._askDrafts instanceof Map)) askQuestions._askDrafts = new Map();
+    return askQuestions._askDrafts;
+  }
+  function askDraftKey(questions: any, sid: any): string {
+    return String(sid == null ? "" : sid) + "\n" + JSON.stringify(questions || []);
+  }
+  function askDraftSid(): any {
+    // 打开时的会话（render 时记录）：中途切会话后关闭仍归属原会话，不串台
+    return askQuestions._askSessionId != null ? askQuestions._askSessionId : state.sessionId;
+  }
+  function snapshotAskDraft(): void {
+    const qs = state.pendingAskQuestions;
+    if (!Array.isArray(qs) || !qs.length) return;
+    const answers: any[] = [];
+    askQuestions.querySelectorAll(".ask-question").forEach(function (item: any) {
+      const selected: any[] = [];
+      item.querySelectorAll(".ask-option.selected").forEach(function (chip: any) {
+        selected.push(chip.textContent);
+      });
+      const custom = item.querySelector(".ask-custom");
+      answers.push({ selected: selected, custom: custom ? custom.value : "" });
+    });
+    const supp = askQuestions.querySelector(".ask-supplement-input");
+    const store = askDraftStore();
+    store.set(askDraftKey(qs, askDraftSid()), {
+      answers: answers,
+      supplement: supp ? supp.value : "",
+      media: askMediaList().slice(),
+      docs: askDocsList().slice(),
+    });
+    while (store.size > ASK_DRAFT_LIMIT) {
+      const oldest = store.keys().next().value;
+      releaseAskDraft(store.get(oldest), oldest);
+      store.delete(oldest);
+    }
+  }
+  function releaseAskDraft(draft: any, selfKey: any): void {
+    if (!draft) return;
+    const keep = new Set();
+    askDraftStore().forEach(function (other: any, key: any) {
+      if (key === selfKey) return;
+      (other.media || []).forEach(function (item: any) { keep.add(item); });
+    });
+    askMediaList().forEach(function (item: any) { keep.add(item); });
+    (draft.media || []).forEach(function (item: any) {
+      if (!keep.has(item)) revokeAskObjectUrl(item);
+    });
+  }
+  function readAskDraft(questions: any): any {
+    return askDraftStore().get(askDraftKey(questions, state.sessionId)) || null;
+  }
+  function discardAskDraft(questions: any): void {
+    askDraftStore().delete(askDraftKey(questions, askDraftSid()));
   }
   function renderAskAttachments(): void {
     const grid = askQuestions.querySelector(".ask-attach-grid");
@@ -521,6 +589,8 @@
   }
 
   function openAskModal(questions: any, sourceBlock: any): void {
+    // 切题保护：弹窗正为另一提问打开时，先把当前作答存为草稿再切换
+    if (state.pendingAskQuestions && askModal && !askModal.classList.contains("hidden")) snapshotAskDraft();
     state.pendingAskQuestions = Array.isArray(questions) ? questions : [];
     state.pendingAskBlock = sourceBlock || null;
     renderAskModal(state.pendingAskQuestions);
@@ -529,9 +599,13 @@
   }
 
   function closeAskModal(): void {
-    // 丢弃弹窗级附件暂存（提交路径已提前切片，不受影响）
+    // 先存草稿（作答/补充/附件随草稿转移，重开恢复；确认发送后由发送路径丢弃）
+    snapshotAskDraft();
     askQuestions._askDisposed = true;
-    clearAskAttachments();
+    // 与草稿数组解绑（不 revoke：草稿预览与已切片的发送附件还要用；淘汰时释放）
+    askQuestions._askMedia = [];
+    askQuestions._askDocs = [];
+    askQuestions._askPending = 0;
     askModal.classList.add("hidden");
     askModal.setAttribute("aria-hidden", "true");
     state.pendingAskQuestions = null;
@@ -611,7 +685,7 @@
     const media = askMediaList().slice();
     const docs = askDocsList().slice();
     closeAskModal();
-    submitAskAnswer(text, sourceBlock, media, docs);
+    submitAskAnswer(text, sourceBlock, media, docs, questions);
   }
   askSubmit.addEventListener("click", handleAskSubmit);
   $("#askModalClose").addEventListener("click", closeAskModal);
@@ -625,7 +699,7 @@
   //   「插入回答（后续轮次整体后推）」/「删除提问之后所有」/「取消」。
   //   模式信息从卡片所在轮次的 data-round 推导（历史/实时流均有标注）；
   // 找不到轮号（旧数据/异常结构）降级为普通发送
-  function submitAskAnswer(text: any, sourceBlock: any, media?: any, docs?: any): void {
+  function submitAskAnswer(text: any, sourceBlock: any, media?: any, docs?: any, questions?: any): void {
     // 定位提问卡片所在轮次号：卡片 → 所在轮次 DOM 锚点 → data-round
     function findAskRound(): any {
       if (!sourceBlock || !sourceBlock.isConnected) return null;
@@ -645,6 +719,7 @@
       // 降级：拿不到轮号走直接发送（不碰主输入框：旧 input.value 写法会覆盖
       // 用户正在输入的草稿，还会把主输入框附件误带进回答）
       clearNodesAfterAskBlock(sourceBlock);
+      discardAskDraft(questions);
       App.send({ text: text, media: askMedia, docs: askDocs });
       return;
     }
@@ -676,15 +751,16 @@
     if (!hasLaterRounds) {
       // 自动弹窗的正常续答走普通发送，统一接收 round_started 并跟随实时输出。
       // 只有中间插入才需要 insert_round，末尾续答不应进入历史编辑分支。
+      discardAskDraft(questions);
       App.send({ text: text, media: askMedia, docs: askDocs });
       return;
     }
     // 后面已有对话（回答轮或普通对话）：三选确认后再发送
-    showAskAnswerConfirm(text, askRound, hasExistingAnswer, askMedia, askDocs);
+    showAskAnswerConfirm(text, askRound, hasExistingAnswer, askMedia, askDocs, questions);
   }
 
   // 三选确认弹层（独立轻量模态，复用 tool-modal 遮罩风格）
-  function showAskAnswerConfirm(text: any, askRound: any, hasExistingAnswer: any, media?: any, docs?: any): void {
+  function showAskAnswerConfirm(text: any, askRound: any, hasExistingAnswer: any, media?: any, docs?: any, questions?: any): void {
     const backdrop = el("div", "tool-modal-backdrop ask-answer-backdrop");
     const dialog = el("div", "ask-answer-confirm");
     // hasExistingAnswer=true → 主操作「更新该回答轮」（regen 替换旧回答轮）；
@@ -709,9 +785,11 @@
     truncateBtn.type = "button";
     cancelBtn.addEventListener("click", function () {
       backdrop.remove();
+      // 取消不丢草稿：用户可重新打开提问卡片继续作答后再次提交
     });
     updateBtn.addEventListener("click", function () {
       backdrop.remove();
+      discardAskDraft(questions);
       if (hasExistingAnswer) {
         // 更新该回答轮 = 编辑重发语义：替换旧回答轮（原位重跑）
         App.confirmEditResend({
@@ -729,6 +807,7 @@
     });
     truncateBtn.addEventListener("click", function () {
       backdrop.remove();
+      discardAskDraft(questions);
       // 删除之后所有 = truncate 预演确认后发送（破坏面大，走既有 dry_run 明细）
       App.confirmEditResend({
         msg: null,

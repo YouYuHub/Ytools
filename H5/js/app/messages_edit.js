@@ -21,6 +21,8 @@
         '<path d="M20 6 9 17l-5-5"/></svg>';
     const EDIT_TRASH_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
         '<path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-.9 14a2 2 0 0 1-2 1.9H7.9a2 2 0 0 1-2-1.9L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>';
+    const EDIT_DIFF_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+        '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/><path d="M7 9h2M7 13h2M15 9h2M15 13h2"/></svg>';
     function attachUserEditAction(msg) {
         const actions = el("div", "msg-user-actions");
         const copyBtn = el("button", "msg-user-action-btn msg-user-copy-btn");
@@ -95,13 +97,31 @@
         }
         deleteBtn.innerHTML = EDIT_TRASH_ICON + '<span class="msg-user-action-label">删除</span>';
         deleteBtn.addEventListener("click", function () { requestDeleteRound(msg); });
+        // 本轮文件改动（轮底内联汇总块）：默认隐藏，round_diff 缓存命中才显示；
+        // 点击滚动到轮底块并展开（块不存在时回退弹窗）
+        const diffBtn = el("button", "msg-user-action-btn msg-user-diff-btn hidden");
+        diffBtn.type = "button";
+        diffBtn.title = "查看本轮文件改动";
+        diffBtn.innerHTML = EDIT_DIFF_ICON + '<span class="msg-user-action-label">改动</span>';
+        diffBtn.addEventListener("click", function () {
+            const data = msg._editData || {};
+            const round = (msg.dataset && msg.dataset.round) || data.round;
+            if (App.roundDiff && App.roundDiff.locate)
+                App.roundDiff.locate(round);
+            else if (App.roundDiff)
+                App.roundDiff.open(round);
+        });
         // 显示顺序：删除在左（危险操作与内容区隔离），复制/编辑靠右——
         // 常用的复制/编辑位于视觉末端，减少删除按钮的误触概率
         actions.appendChild(deleteBtn);
         actions.appendChild(insertBtn);
         actions.appendChild(copyBtn);
         actions.appendChild(editBtn);
+        actions.appendChild(diffBtn);
         msg.appendChild(actions);
+        // 缓存可能已先加载完：补一次显隐同步（无改动轮次保持隐藏）
+        if (App.roundDiff)
+            App.roundDiff.updateButtons();
     }
     // 从历史 content 部件提取附件项（media:// 引用，直接复用无需重新上传）
     function extractUserMediaItems(content) {

@@ -155,6 +155,20 @@ async def get_change_diff(session_id: str = "default", key: str = "", v: int = 0
     return JSONResponse(content=data)
 
 
+@api_file_history_router.get("/rounds_touched")
+async def get_rounds_touched(session_id: str = "default"):
+    """各轮次文件触碰摘要（轮次改动按钮显隐用）：{rounds: [{round, files, changes}]}。"""
+    data = await _store_call(store.rounds_touched, session_id)
+    return JSONResponse(content=data)
+
+
+@api_file_history_router.get("/round_diff")
+async def get_round_diff(session_id: str = "default", round: int = 0):
+    """第 N 轮文件汇总 diff（只读）：本轮触碰过的每文件各一段净 diff。"""
+    data = await _store_call(store.round_diff, session_id, int(round))
+    return JSONResponse(content=data)
+
+
 @api_file_history_router.post("/hunk_undo")
 async def undo_hunk(request: HunkUndoRequest):
     """撤回差异块（until_hunk=True 时撤回此处及之后，磁盘同步写回）。"""

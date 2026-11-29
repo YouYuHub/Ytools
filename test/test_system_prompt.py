@@ -107,6 +107,26 @@ class ChartBlockPromptTests(unittest.TestCase):
         )
 
 
+class MediaFenceProtocolTests(unittest.TestCase):
+    """围栏代码块公共协议：svg/mermaid/canvas/chart 的共用规则只说一遍。"""
+
+    def test_common_protocol_present_and_per_section_boilerplate_removed(self):
+        prompt = sp.build_media_tag_prompt()
+        self.assertIn("## 代码块通用协议（svg/mermaid/canvas/chart 共用）", prompt)
+        self.assertIn("前后留空行", prompt)
+        # 各节不再重复通用规则（小写标签/独立成段/未闭合处理只在协议节出现）
+        self.assertNotIn("语言标签必须是小写 svg", prompt)
+        self.assertNotIn("语言标签必须是小写 mermaid", prompt)
+        self.assertNotIn("多张图片用多个 ```svg 代码块", prompt)
+        self.assertNotIn("多张图用多个 ```mermaid 代码块", prompt)
+        self.assertNotIn("多张图用多个 ```chart 代码块", prompt)
+        # 各节特有规则保留
+        self.assertIn("viewBox 与 width/height", prompt)
+        self.assertIn("flowchart LR", prompt)
+        self.assertIn("类目建议", prompt)
+        self.assertIn("不要嵌套 ``` 栅栏", prompt)
+
+
 class ToolCallTimeoutNoteTests(unittest.TestCase):
     """MCP 工具超时的可变配置说明。"""
 
@@ -124,6 +144,7 @@ class ToolCallTimeoutNoteTests(unittest.TestCase):
         # 当前措辞：说明超时后果与拆分建议（用户改配置后下一轮生效）
         self.assertIn("超时会被中止并返回错误", prompt)
         self.assertIn("拆分", prompt)
+        self.assertIn("工具自带的超时参数可设为与配置值相同", prompt)
 
     def test_zero_timeout_unlimited_branch(self):
         prompt = self._prompt(0)
@@ -171,19 +192,36 @@ class ConditionalNoteTests(unittest.TestCase):
         finally:
             set_env_vars({"REASONING_RETURN_MAX_LENGTH": DEFAULT_REASONING_RETURN_MAX_LENGTH})
 
+    def test_tool_result_note_points_to_reply_not_summary(self):
+        # 工具结果截断注：不承诺"摘要保留"（压缩前截掉即丢失），指引写正文/落盘
+        from config import DEFAULT_TOOL_RESULT_RETURN_MAX_LENGTH
+        try:
+            set_env_vars({"HISTORY_TOOL_RESULT_RETURN_MAX_LENGTH": 800})
+            prompt = sp.build_sys_prompt()
+            self.assertIn("只回传最前面 800 字符", prompt)
+            self.assertIn("不要只留在工具结果里", prompt)
+            self.assertNotIn("由上下文摘要保留", prompt)
+            set_env_vars({"HISTORY_TOOL_RESULT_RETURN_MAX_LENGTH": 0})
+            prompt = sp.build_sys_prompt()
+            self.assertIn("只保留工具调用参数", prompt)
+            self.assertIn("重要结论应写入正文回复或调用工具落盘", prompt)
+        finally:
+            set_env_vars({"HISTORY_TOOL_RESULT_RETURN_MAX_LENGTH": DEFAULT_TOOL_RESULT_RETURN_MAX_LENGTH})
+
     def test_file_tool_selection_priority_is_present(self):
         prompt = sp.build_sys_prompt()
-        self.assertIn("search_files 只搜索文件内容，file_pattern 只筛选范围、不列出文件名", prompt)
-        self.assertIn("按文件名查找或列出文件时", prompt)
-        self.assertIn("使用 list_files（若本轮可用）", prompt)
-        self.assertIn("多文件修改可用 apply_patch", prompt)
-        self.assertIn("用 read_file 核对原文，edit_file 修改局部", prompt)
-        self.assertIn("write_file 的 mode 必传（create 新建/overwrite 覆盖/append 追加）", prompt)
-        self.assertIn("不传会报 INVALID_ARGUMENTS 且文件不会被修改", prompt)
-        self.assertIn("poll_command 只传 job_id 自动续取输出", prompt)
-        self.assertIn("status=running 或 has_more=true", prompt)
-        self.assertIn("独立服务显式 background=true，stop_command 停止", prompt)
-        self.assertIn("需要用户回答时单独调用 ask_user", prompt)
+        # 工具路由表：只保留跨工具分工（职责边界是 schema 给不了的）
+        self.assertIn("search_files 只搜文件内容、不列文件名", prompt)
+        self.assertIn("按文件名查找使用 list_files（若本轮可用）", prompt)
+        self.assertIn("读文件用 read_file、局部修改用 edit_file、多文件修改用 apply_patch", prompt)
+        self.assertIn("终端任务用 run_command 发起、poll_command 续取输出、stop_command 停止", prompt)
+        self.assertIn("输出出现替换字符或乱码时，用 encoding 指定编码重读", prompt)
+        # 参数机制以各工具 schema 为准，路由表不得复述（防双源头分叉）
+        self.assertNotIn("write_file 的 mode 必传", prompt)
+        self.assertNotIn("默认短等", prompt)
+        self.assertNotIn("转批处理双写", prompt)
+        self.assertNotIn("先软中断再杀树", prompt)
+        self.assertNotIn("单独调用 ask_user", prompt)
 
 
 class ReadMediaNoteTests(unittest.TestCase):

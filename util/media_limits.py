@@ -281,3 +281,101 @@ def upgrade_audio_on_url_error(error, messages):
     if not audio_base64_url_error(error):
         return None
     return _convert_audio_parts(messages)
+
+
+_VIDEO_REJECTED_PATTERNS = (
+    re.compile(r"video.{0,40}too short", re.I),
+    re.compile(r"too short.{0,40}video", re.I),
+    re.compile(r"invalid.{0,20}video", re.I),
+    re.compile(r"video.{0,20}invalid", re.I),
+    re.compile(r"failed to load video", re.I),
+    re.compile(r"unsupported.{0,20}video", re.I),
+    re.compile(r"video.{0,20}not.{0,20}support", re.I),
+    re.compile(r"cannot.{0,20}(load|parse|decode).{0,20}video", re.I),
+)
+
+# 降级输入 clip 上限：超过则跳过该部件（原错误透出，避免超大解码内存 spike）
+_VIDEO_DOWNGRADE_MAX_BYTES = 200 * 1024 * 1024
+
+
+def video_rejected_error(error) -> bool:
+    """供应商拒收视频的文本签名（400 文案，大小写不敏感）。"""
+    text = str(error or "")
+    return any(p.search(text) for p in _VIDEO_REJECTED_PATTERNS)
+
+
+def _video_data_url_bytes(part):
+    """video_url 部件内联 data: 视频字节；非内联/非法返回 None。"""
+    if not isinstance(part, dict) or part.get("type") != "video_url":
+        return None
+    value = part.get("video_url")
+    url = value.get("url") if isinstance(value, dict) else None
+    if not isinstance(url, str) or ";base64," not in url:
+        return None
+    import base64
+
+    try:
+        return base64.b64decode(url.split(";base64,", 1)[1])
+    except Exception:
+        return None
+
+
+def _frames_sheet_for_clip_bytes(raw: bytes):
+    """clip 字节 → 关键帧拼图部件（均匀 6 帧；失败返回 None）。
+
+    自包含降级：失败片段本身就是抽帧源（即失败区间），无需反查源文件；
+    临时文件随调随清，不写会话缓存（降级一次性的，重试命中即复用内存结果）。
+    """
+    import tempfile
+    from pathlib import Path
+
+    from memory import file_memory as fm
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="video_downgrade_") as tmp:
+            src = Path(tmp) / "clip.mp4"
+            src.write_bytes(raw)
+            built = fm._build_video_frames_sheet(src, Path(tmp) / "cache", None, None, None, None)
+    except Exception:
+        return None
+    if not isinstance(built, dict) or built.get("error"):
+        return None
+    part = built.get("part")
+    if not isinstance(part, dict) or part.get("type") != "image_url":
+        return None
+    return part
+
+
+def downgrade_video_on_error(error, messages):
+    """命中视频拒收签名时把内联视频部件换成关键帧拼图，返回新 messages，否则 None。
+
+    供 chat_llm 400/SSE-error 分支调用：经 retry_messages 通道重发一次
+    （不计网络重试），与 AUDIO_DATA_URL_UPGRADE 同模式。转换后消息里不再
+    有 video_url 部件，天然无循环风险；http 直链与超大片段跳过（无可转换
+    部件时返回 None，原错误透出）。
+    """
+    if not video_rejected_error(error):
+        return None
+    if not any(
+        isinstance(msg, dict)
+        and isinstance(msg.get("content"), list)
+        and any(_video_data_url_bytes(p) is not None for p in msg["content"])
+        for msg in (messages or [])
+    ):
+        return None
+    result = copy.deepcopy(messages)
+    converted_any = False
+    for msg in result:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        for index, part in enumerate(content):
+            raw = _video_data_url_bytes(part)
+            if raw is None or len(raw) > _VIDEO_DOWNGRADE_MAX_BYTES:
+                continue
+            sheet_part = _frames_sheet_for_clip_bytes(raw)
+            if sheet_part is None:
+                continue
+            content[index] = sheet_part
+            converted_any = True
+    return result if converted_any else None

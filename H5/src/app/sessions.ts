@@ -1536,6 +1536,8 @@
     // 合并位置仍是旧的），不等下一个流事件就把头放回直播容器顶部；
     // 正在看旧历史时跳过（直播隐藏中，返回尾部时由 restoreTail 同步）。
     if (!hidden && App.processGroups) App.processGroups.sync(chatInner);
+    // 直播容器挂回后轮底汇总块可能错位（挂回前后锚点变化）：立即重同步位置
+    if (!hidden && App.roundDiff && typeof App.roundDiff.syncBlocks === "function") App.roundDiff.syncBlocks();
     // 模型名刷新已提升到 openSession 主流程（此处不再调用，避免同一次打开重复请求）
     return true;
   }

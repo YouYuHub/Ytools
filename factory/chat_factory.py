@@ -185,7 +185,7 @@ def _format_tool_result(result: Any) -> str:
         model_result = result.get("_model_result")
         result = model_result if isinstance(model_result, dict) else {
             k: v for k, v in result.items()
-            if k not in ("_file_diff", "_file_history", "_model_result")
+            if k not in ("_file_diff", "_file_history", "_model_result", "_file_history_resync")
         }
         # 原生文档块（read_document 返回）：数据本体为 base64，绝不能进入
         # 模型文本上下文或 JSONL；只保留可追溯文件引用和一次性发送说明
@@ -755,7 +755,7 @@ async def _compact_task_context_if_needed(
         rebuilt = [{
             "role": "system",
             "content": (
-                "你是一个聪明的助手，正在使用 Ytools 程序帮忙用户，你需要自行判断是否需要调用工具，并结合你之前使用的工具（如果有）的结果，调用工具的结果只有你可见，请根据用户使用的语言回答用户问题。\n"
+                "你是一个聪明的助手，正在使用 Ytools 程序帮忙用户，你需要自行判断是否需要调用工具；工具结果直接返回给你，请结合结果继续任务，并根据用户使用的语言回答用户问题。\n"
                 + runtime_sys_text
                 + file_block_text
             ),
@@ -1311,7 +1311,7 @@ async def _run_chat_generation(
             messages.insert(0, {
                 "role": "system",
                 "content": (
-                    "你是一个聪明的助手，正在使用 Ytools 程序帮忙用户，你需要自行判断是否需要调用工具，并结合你之前使用的工具（如果有）的结果，调用工具的结果只有你可见，请根据用户使用的语言回答用户问题。\n"
+                    "你是一个聪明的助手，正在使用 Ytools 程序帮忙用户，你需要自行判断是否需要调用工具；工具结果直接返回给你，请结合结果继续任务，并根据用户使用的语言回答用户问题。\n"
                     + runtime_sys_text
                 ),
             })
@@ -1606,7 +1606,7 @@ async def _run_chat_generation(
                             main_system = {
                                 "role": "system",
                                 "content": (
-                                    "你是一个聪明的助手，正在使用 Ytools 程序帮忙用户，你需要自行判断是否需要调用工具，并结合你之前使用的工具（如果有）的结果，调用工具的结果只有你可见，请根据用户使用的语言回答用户问题。\n"
+                                    "你是一个聪明的助手，正在使用 Ytools 程序帮忙用户，你需要自行判断是否需要调用工具；工具结果直接返回给你，请结合结果继续任务，并根据用户使用的语言回答用户问题。\n"
                                     + runtime_sys_text
                                     + active_file_block
                                 ),
@@ -2483,7 +2483,8 @@ async def _run_chat_generation(
                 bounded_args = {**ta, "_max_chars": model_tool_output_char_budget(chat_config_effective),
                                 "_max_tokens": document_budget,
                                 "_default_shell": resolve_default_command_shell(session_id),
-                                "_session_id": session_id}
+                                "_session_id": session_id,
+                                "_round_number": current_round_number}
                 if tn == TODO_TOOL_NAME:
                     # 模型自我规划：校验并写入会话 todo（_meta.todo），随后推 SSE 给前端
                     if todo_blocked:
@@ -2787,6 +2788,14 @@ async def _run_chat_generation(
                     permission_runtime.finish_call("main", tool_call_id, raw_result)
                     ret = _format_tool_result(raw_result)
                     file_diff = raw_result.get("_file_diff") if isinstance(raw_result, dict) else None
+                    # 终端补记信号：run_command/poll/stop 在补记 external 版本后设置
+                    # _file_history_resync（已在 _format_tool_result 中剥离，不进模型上下文）；
+                    # 映射为 SSE 顶级标记，前端据此刷新文件徽标/轮次改动按钮——否则
+                    # 终端改动的文件链更新了，前端却要等切会话/聚焦才显示。
+                    _resync = raw_result.get("_file_history_resync") if isinstance(raw_result, dict) else None
+                    file_history_touched = bool(
+                        isinstance(_resync, dict) and (_resync.get("recorded") or 0) > 0
+                    )
                     # 超大结果拒绝：超过阈值时结果不进入模型上下文，
                     # 改为写入"输出过长"反馈让模型重新考虑工具使用；
                     # 原始结果只保留截断预览到 JSONL，连续超长达到上限后终止任务
@@ -2835,6 +2844,8 @@ async def _run_chat_generation(
                                 "oversized": True,
                             }
                         }
+                        if file_history_touched:
+                            oversized_event["tool_return"]["file_history_touched"] = True
                         await _stream_emit(stream, f"data: {json.dumps(oversized_event, ensure_ascii=False)}\n\n")
                         # 以 tool role 添加超长反馈消息（符合 OpenAI API 规范），模型将看到并重新规划
                         if provider_state:
@@ -2875,6 +2886,8 @@ async def _run_chat_generation(
                     }
                     if file_diff:
                         tool_ret["tool_return"]["file_diff"] = file_diff
+                    if file_history_touched:
+                        tool_ret["tool_return"]["file_history_touched"] = True
                     if tool_name == SUB_AGENT_TOOL_NAME and isinstance(tool_result.get("_sub_agent"), dict):
                         # 子任务最终回复：前端不渲染为普通工具气泡，
                         # 而是在对应子任务块尾部显示"最终回复已返回父智能体"引用条；

@@ -169,3 +169,17 @@ test('到货零进展时停止接力不再空转',async()=>{
     assert.equal(await settleCalls(f),2); // 初载 + 一次零进展，随后停止
   }finally{f.dom.window.close();}
 });
+test('分页重绘不暂存轮底改动汇总块（由 roundDiff 按轮重建，不重复不堆底）',async()=>{
+  const f=setupCatchUp(()=>page());try{
+    const opened=await f.pages.open('a');
+    f.w.App.renderRecords(opened.records);
+    const chat=f.w.document.querySelector('#chat');
+    const live=f.w.document.createElement('div');live.className='msg';live.textContent='live';
+    const block=f.w.document.createElement('details');block.className='round-diff-inline';
+    block.setAttribute('data-round','61');
+    chat.appendChild(live);chat.appendChild(block);
+    await f.pages.loadBefore(61);
+    assert.ok(chat.contains(live),'实时节点应保留');
+    assert.equal(chat.querySelectorAll('.round-diff-inline').length,0,'汇总块不应被暂存补回');
+  }finally{f.dom.window.close();}
+});

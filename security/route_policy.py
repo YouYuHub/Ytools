@@ -47,6 +47,8 @@ LEGACY_ROUTES = frozenset({
     ('GET', '/file_diff/content'),
     ('GET', '/file_diff/full_view'),
     ('GET', '/file_diff/list'),
+    ('GET', '/file_diff/round_diff'),
+    ('GET', '/file_diff/rounds_touched'),
     ('GET', '/file_diff/total_diff'),
     ('GET', '/file_diff/versions'),
     ('GET', '/permissions/media'),

@@ -29,6 +29,7 @@ from util.media_limits import (
     downgrade_native_doc_on_format_error,
     normalize_input_audio_for_endpoint,
     upgrade_audio_on_url_error,
+    downgrade_video_on_error,
 )
 from util.logger import get_logger
 from util.token_estimate import text_token_estimate
@@ -824,6 +825,11 @@ class ChatLLM:
                                 retry_messages = upgraded
                                 yield f"data: {json.dumps({'warning': {'code': 'AUDIO_DATA_URL_UPGRADE', 'message': '供应商要求音频为 data URL 形态，已将纯 base64 音频转换后重新请求。'}}, ensure_ascii=False)}\n\n"
                                 continue
+                            downgraded_video = downgrade_video_on_error(error_text, payload["messages"])
+                            if downgraded_video is not None:
+                                retry_messages = downgraded_video
+                                yield f"data: {json.dumps({'warning': {'code': 'VIDEO_FRAMES_DOWNGRADE', 'message': '供应商拒收视频，已自动转为关键帧拼图并重新请求（无音频内容）。'}}, ensure_ascii=False)}\n\n"
+                                continue
                         http_error = f"HTTP Error: {status_str}: {error_text}"
                         retry_count += 1
                         if retry_max_attempts > 0 and retry_count > retry_max_attempts:
@@ -881,6 +887,13 @@ class ChatLLM:
                                     retry_messages = upgraded
                                     media_limit_retry = True
                                     yield f"data: {json.dumps({'warning': {'code': 'AUDIO_DATA_URL_UPGRADE', 'message': '供应商要求音频为 data URL 形态，已将纯 base64 音频转换后重新请求。'}}, ensure_ascii=False)}\n\n"
+                                    break
+                            if not saw_any_output:
+                                downgraded_video = downgrade_video_on_error(error_frame_text, payload["messages"])
+                                if downgraded_video is not None:
+                                    retry_messages = downgraded_video
+                                    media_limit_retry = True
+                                    yield f"data: {json.dumps({'warning': {'code': 'VIDEO_FRAMES_DOWNGRADE', 'message': '供应商拒收视频，已自动转为关键帧拼图并重新请求（无音频内容）。'}}, ensure_ascii=False)}\n\n"
                                     break
                             retry_count += 1
                             failure = _upstream_retry_frame(error_frame_text, retry_count, retry_max_attempts, partial=saw_any_output)
@@ -1166,6 +1179,11 @@ class ChatLLM:
                                 retry_messages = upgraded
                                 yield f"data: {json.dumps({'warning': {'code': 'AUDIO_DATA_URL_UPGRADE', 'message': '供应商要求音频为 data URL 形态，已将纯 base64 音频转换后重新请求。'}}, ensure_ascii=False)}\n\n"
                                 continue
+                            downgraded_video = downgrade_video_on_error(error_text, payload["messages"])
+                            if downgraded_video is not None:
+                                retry_messages = downgraded_video
+                                yield f"data: {json.dumps({'warning': {'code': 'VIDEO_FRAMES_DOWNGRADE', 'message': '供应商拒收视频，已自动转为关键帧拼图并重新请求（无音频内容）。'}}, ensure_ascii=False)}\n\n"
+                                continue
                         http_error = f"HTTP Error: {status_str}: {error_text}"
                         retry_count += 1
                         if retry_max_attempts > 0 and retry_count > retry_max_attempts:
@@ -1222,6 +1240,13 @@ class ChatLLM:
                                     retry_messages = upgraded
                                     media_limit_retry = True
                                     yield f"data: {json.dumps({'warning': {'code': 'AUDIO_DATA_URL_UPGRADE', 'message': '供应商要求音频为 data URL 形态，已将纯 base64 音频转换后重新请求。'}}, ensure_ascii=False)}\n\n"
+                                    break
+                            if not saw_any_output:
+                                downgraded_video = downgrade_video_on_error(error_frame_text, payload["messages"])
+                                if downgraded_video is not None:
+                                    retry_messages = downgraded_video
+                                    media_limit_retry = True
+                                    yield f"data: {json.dumps({'warning': {'code': 'VIDEO_FRAMES_DOWNGRADE', 'message': '供应商拒收视频，已自动转为关键帧拼图并重新请求（无音频内容）。'}}, ensure_ascii=False)}\n\n"
                                     break
                             retry_count += 1
                             failure = _upstream_retry_frame(error_frame_text, retry_count, retry_max_attempts, partial=saw_any_output)
@@ -1509,6 +1534,10 @@ class ChatLLM:
                         upgraded = upgrade_audio_on_url_error(error_text, payload["messages"])
                         if upgraded is not None:
                             retry_messages = upgraded
+                            continue
+                        downgraded_video = downgrade_video_on_error(error_text, payload["messages"])
+                        if downgraded_video is not None:
+                            retry_messages = downgraded_video
                             continue
                     raise RuntimeError(f"HTTP Error: {status_str}: {error_text}")
                 last_step = "read_body"

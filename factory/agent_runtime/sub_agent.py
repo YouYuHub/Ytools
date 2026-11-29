@@ -277,7 +277,7 @@ def _format_result_text(result: Any) -> str:
         model_result = result.get("_model_result")
         result = model_result if isinstance(model_result, dict) else {
             k: v for k, v in result.items()
-            if k not in ("_file_diff", "_file_history", "_model_result")
+            if k not in ("_file_diff", "_file_history", "_model_result", "_file_history_resync")
         }
         # 原生文档块（read_document 返回）：数据本体为 base64，绝不能进入
         # 模型文本上下文或 JSONL；只保留可追溯文件引用和一次性发送说明
@@ -1235,7 +1235,8 @@ class SubAgentRunner:
                 continue
             bounded_args = {**ta, "_max_chars": model_tool_output_char_budget(media_config),
                             "_default_shell": resolve_default_command_shell(ctx.session_id),
-                            "_session_id": ctx.session_id, "_command_owner_agent": ctx.agent_id}
+                            "_session_id": ctx.session_id, "_command_owner_agent": ctx.agent_id,
+                            "_round_number": ctx.parent_round_number}
             file_tool_result = (await run_sync_tool(ctx.file_access.execute, ctx.agent_id, tn, bounded_args, try_execute_builtin_file_tool)
                                 if ctx.file_access else await run_sync_tool(try_execute_builtin_file_tool, tn, bounded_args))
             if file_tool_result is not None:
@@ -1776,6 +1777,12 @@ class SubAgentRunner:
                 sub_file_diff = (
                     sub_raw_result.get("_file_diff") if isinstance(sub_raw_result, dict) else None
                 )
+                _sub_resync = (
+                    sub_raw_result.get("_file_history_resync") if isinstance(sub_raw_result, dict) else None
+                )
+                _sub_touched = bool(
+                    isinstance(_sub_resync, dict) and (_sub_resync.get("recorded") or 0) > 0
+                )
                 await self._emit(
                     "tool_result",
                     tool_call_id=tool_call_id,
@@ -1784,6 +1791,7 @@ class SubAgentRunner:
                     result=ret,
                     oversized=False,
                     **({"file_diff": sub_file_diff} if sub_file_diff else {}),
+                    **({"file_history_touched": True} if _sub_touched else {}),
                     seq=self._seq,
                 )
                 tool_is_error = bool(tool_result.get("error") or (isinstance(sub_raw_result, dict) and sub_raw_result.get("error")))

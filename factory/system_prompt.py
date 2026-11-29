@@ -93,6 +93,11 @@ def build_media_tag_prompt() -> str:
         "规则：仅引用你确认存在的文件（必要时先用工具核实路径）；每个标签必须独立成行；"
         "src 使用双引号；不要附加 style/onclick 等其它属性；无法展示时直接用文字说明路径。\n"
         "\n"
+        "## 代码块通用协议（svg/mermaid/canvas/chart 共用）\n"
+        "1. 语言标签小写（```svg / ```mermaid / ```canvas / ```chart），块内只放一份内容；\n"
+        "2. 每个代码块独立成段（前后留空行），一行一张；多张用多个代码块；\n"
+        "3. 未闭合时先按普通代码展示，闭合后切换为双视图/图表；块外不要输出真实 <svg>/<image> 标签。\n"
+        "\n"
         "## SVG 图片生成（代码即图片）\n"
         "需要生成图片（图表/曲线/logo/图标/示意图/几何插画/文字海报等矢量图形）时，"
         "不要输出 <image> 标签，直接输出 ```svg 代码块，前端会渲染为「代码 / 图片」双视图控件：\n"
@@ -103,11 +108,8 @@ def build_media_tag_prompt() -> str:
         "</svg>\n"
         "```\n"
         "````\n"
-        "要求：\n"
-        "1. 语言标签必须是小写 svg（```svg），块内只放一份完整源码（以 <svg 开头、</svg> 结尾）；\n"
-        "2. 每个代码块独立成段（前后留空行），一行一张；多张图片用多个 ```svg 代码块；\n"
-        "3. 根节点建议带 viewBox 与 width/height 属性（复制为 PNG 时按此定尺寸）；\n"
-        "4. 不要在块外输出真实 <svg>/<image> 标签；未闭合时先按普通代码展示，闭合后切换为双视图。\n"
+        "要求：块内是完整源码（以 <svg 开头、</svg> 结尾）；"
+        "根节点建议带 viewBox 与 width/height 属性（复制为 PNG 时按此定尺寸）。\n"
         "\n"
         "## 数学公式（KaTeX）\n"
         "需要表达数学公式时，输出 LaTeX 源码并用以下定界符包裹（前端用 KaTeX 渲染）：\n"
@@ -127,30 +129,21 @@ def build_media_tag_prompt() -> str:
         "    B -->|否| D[结束]\n"
         "```\n"
         "````\n"
-        "要求：\n"
-        "1. 语言标签必须是小写 mermaid（```mermaid），块内只放一份图表定义（节点文本含特殊字符时用引号包裹）；\n"
-        "2. 每个代码块独立成段（前后留空行），一行一张图；多张图用多个 ```mermaid 代码块；\n"
-        "3. 不要在块外输出真实 <svg>/<image> 标签；未闭合时先按普通代码展示，闭合后渲染为图表。\n"
-        "4. 排版建议：多阶段/含多个子图的流程图优先顶层 `flowchart LR`（阶段横向排开）、子图内用 `direction TB`；"
+        "要求：节点文本含特殊字符时用引号包裹；"
+        "排版建议：多阶段/含多个子图的流程图优先顶层 `flowchart LR`（阶段横向排开）、子图内用 `direction TB`；"
         "节点文字尽量简短（细节放正文），回环边只保留必要者；超过约 20 个节点时拆成「总览 + 分阶段细节」多张图，"
         "避免单图过窄过长影响可读性。\n"
         "\n"
         "## Canvas 程序块（沙箱运行确认）\n"
         "需要用代码绘制图形/动画/数据可视化，或运行一段演示脚本（如可交互小游戏）时，"
-        "输出 ```canvas 代码块（语言标签小写，块内只放一段脚本，不要嵌套 ``` 栅栏；前端提供沙箱与画布）：\n"
+        "输出 ```canvas 代码块（块内只放一段脚本，不要嵌套 ``` 栅栏；前端提供沙箱与画布）：\n"
         "````\n"
         "```canvas\n"
-        "// 深色渐变背景 + 居中文字\n"
+        "// 渐变背景 + 居中文字（stage/ctx 已预置）\n"
         "const W = stage.width, H = stage.height;\n"
         "const g = ctx.createLinearGradient(0, 0, W, H);\n"
-        "g.addColorStop(0, '#1e3a8a');\n"
-        "g.addColorStop(1, '#0ea5e9');\n"
-        "ctx.fillStyle = g;\n"
-        "ctx.fillRect(0, 0, W, H);\n"
-        "ctx.fillStyle = '#fff';\n"
-        "ctx.font = 'bold 36px sans-serif';\n"
-        "ctx.textAlign = 'center';\n"
-        "ctx.fillText('Hello Canvas', W / 2, H / 2);\n"
+        "g.addColorStop(0, '#1e3a8a'); g.addColorStop(1, '#0ea5e9'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);\n"
+        "ctx.fillStyle = '#fff'; ctx.font = 'bold 36px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('Hello Canvas', W / 2, H / 2);\n"
         "```\n"
         "````\n"
         "运行环境说明：\n"
@@ -178,10 +171,9 @@ def build_media_tag_prompt() -> str:
         "- series：[{name, data}]，data 与 xAxis 等长，多系列即分组对比；\n"
         "- pie 可简化为 {\"type\": \"pie\", \"data\": [{\"name\", \"value\"}]}；\n"
         "要求：\n"
-        "1. 块内只放一份合法 JSON（双引号、无注释、无尾逗号）；\n"
-        "2. 每个代码块独立成段（前后留空行），一行一张图；多张图用多个 ```chart 代码块；\n"
-        "3. 类目建议 ≤12 个、系列 ≤4 个，标签简短；超限会被截断并注记；\n"
-        "4. 未闭合时先按普通代码展示，闭合后切换为图表；JSON 非法时显示错误说明，请修正重发。\n"
+        "1. 块内只放合法 JSON（双引号、无注释、无尾逗号）；\n"
+        "2. 类目建议 ≤12 个、系列 ≤4 个，标签简短；超限会被截断并注记；\n"
+        "3. JSON 非法时显示错误说明，请修正重发。\n"
     )
 
 
@@ -228,10 +220,10 @@ def build_sys_prompt(
     if tool_call_timeout > 0:
         timeout_note = (
             f"MCP 工具单次执行超时为 {tool_call_timeout:g} 秒（含连接/初始化/调用全过程），"
-            f"另有 {MCP_TOOL_CALL_TIMEOUT_GRACE_SECONDS:g} 秒宽限（实际等待两者之和）："
-            "工具自身的内部超时可设为与配置值相同，其输出仍能正常返回；"
+            f"另有 {MCP_TOOL_CALL_TIMEOUT_GRACE_SECONDS:g} 秒宽限（实际等待两者之和）；"
             "超时会被中止并返回错误。耗时可能较长的操作（构建、批量处理、"
             "等待外部服务）请拆分为多次调用或缩小单次范围。"
+            "工具自带的超时参数可设为与配置值相同（宽限保证其输出能返回）。"
         )
     else:
         timeout_note = (
@@ -268,20 +260,13 @@ def build_sys_prompt(
                 # "请告知用户切换支持视觉的模型。音频不受影响，仍会以多模态部件回传。"
             )
     tool_note = "你只能调用当前请求 tools 字段提供的工具；此前用过的工具若不在当前列表中，就不可用。"
+    # 工具路由表（只保留跨工具分工：各工具的职责边界是 schema 给不了的；
+    # 参数机制一律看各工具自身的 description/参数说明，不在此复述）。
     tool_choice_note = (
-        "search_files 只搜索文件内容，file_pattern 只筛选范围、不列出文件名；按文件名查找或列出文件时，"
-        "使用 list_files（若本轮可用）。搜索按 next_cursor 续读时保留原查询。"
-        "用 read_file 核对原文，edit_file 修改局部；多文件修改可用 apply_patch。write_file 的 mode 必传（create 新建/overwrite 覆盖/append 追加），"
-        "不传会报 INVALID_ARGUMENTS 且文件不会被修改，每次调用务必显式带上。"
-        "命令语法须与 shell 一致；run_command 默认短等 5 秒（交互式 1 秒），poll_command 只传 job_id 自动续取输出；"
-        "cmd 的 FOR 循环变量按交互式单 % 写（%d/%~nd，工具自动转批处理双写），字面量百分号写单个 %（工具自动转义防吞字符），%VAR% 环境变量正常展开；"
-        "status=running 或 has_more=true 时继续查询（completion=awaiting_input 表示在等输入）。"
-        "需跨调用保住 cwd/环境变量/REPL 状态时传 session_id 复用同一常驻 shell（不传=每次新建）；list_jobs 看全部在跑任务。"
-        "独立服务显式 background=true，stop_command 停止（graceful=true 先软中断再杀树）。"
-        "需要连续输入时设 interactive=true，需终端的程序加 tty=true；write_stdin 的 chars 原样发送、提交一行需包含换行，"
-        "控制键用 key（如 ctrl+c/enter/方向键）；tty 输出默认剥离 ANSI，raw=true 保留。"
-        "需要用户回答时单独调用 ask_user，收到回答后继续。"
-        "含替换字符的文本需先核对 encoding。"
+        "search_files 只搜文件内容、不列文件名，按文件名查找使用 list_files（若本轮可用）。"
+        "读文件用 read_file、局部修改用 edit_file、多文件修改用 apply_patch。"
+        "终端任务用 run_command 发起、poll_command 续取输出、stop_command 停止。"
+        "输出出现替换字符或乱码时，用 encoding 指定编码重读。"
     )
     if include_user_progress_note:
         tool_note += (
@@ -304,10 +289,10 @@ def build_sys_prompt(
     if tool_result_limit > 0:
         # 与 chat_history_format._truncate_tool_result_text 的"前 N 字符"语义一致
         notes.append(
-            f"历史轮次中每个工具结果只回传最前面 {tool_result_limit} 字符（超出部分省略）；重要工具结果会由上下文摘要保留。"
+            f"历史轮次中每个工具结果只回传最前面 {tool_result_limit} 字符（超出部分省略）；重要结论应写入正文回复或调用工具落盘，不要只留在工具结果里。"
         )
     elif tool_result_limit == 0:
-        notes.append("后端常规历史上下文只保留工具调用参数；重要工具结果会由上下文摘要保留。")
+        notes.append("后端常规历史上下文只保留工具调用参数；重要结论应写入正文回复或调用工具落盘。")
     # tool_result_limit < 0：工具结果完整回传，无需提示
     if reasoning_limit > 0:
         # 与 full_reasoning[-reasoning_limit:] 的"末尾 N 字符"语义一致

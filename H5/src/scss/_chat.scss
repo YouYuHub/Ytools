@@ -778,6 +778,64 @@ html[data-theme="dark"] .msg .msg-bubble:not(.msg-edit-bubble) {
   min-width: 0;
 }
 
+// ---------- 轮底文件改动汇总块（VSCode 风格内联 details，只读） ----------
+// 头部常驻轮底（用量行/直播容器之后，永不折叠）；内容区复用 .diff-batch
+// 多文件形态（样式与工具块 diff 同口径，不新增 diff 渲染样式）。
+.round-diff-inline {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  // 归属本轮：上沿贴近用量行（负边距抵消部分间距，与用量行 -8px 同 idiom），
+  // 下沿留足间距、远离下一轮提问，避免看起来像后一轮的头。
+  margin: -4px 0 12px;
+  overflow: hidden;
+}
+.round-diff-inline-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  background: var(--bg-code);
+  cursor: pointer;
+  list-style: none;
+  &::-webkit-details-marker { display: none; }
+  &::before { content: "›"; color: var(--text-tertiary); }
+  &:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+}
+.round-diff-inline[open] > .round-diff-inline-head::before { content: "⌄"; }
+.round-diff-inline-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.round-diff-inline-meta {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.round-diff-inline-body {
+  padding: 0 12px 10px;
+  > .diff-batch { margin: 8px 0 0; }
+}
+// 「改动」按钮定位落点短促高亮（900ms 后移除，与编辑器 hunk 跳转同口径）
+.round-diff-inline.is-flash {
+  animation: round-diff-flash 0.9s ease;
+}
+@keyframes round-diff-flash {
+  0% { box-shadow: 0 0 0 2px var(--accent); }
+  100% { box-shadow: none; }
+}
+.round-diff-retry {
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  cursor: pointer;
+  font-size: inherit;
+  &:hover { text-decoration: underline; }
+}
+
 html[data-theme="dark"] {
   .diff-num.is-add,
   .tool-block-diff .diff-num.is-add {

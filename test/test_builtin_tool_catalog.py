@@ -7,7 +7,7 @@ from factory.agent_runtime.tool_validation import argument_error
 
 def test_catalog_schemas_and_names_are_reexported_by_original_module():
     names=[key for key in vars(catalog) if key.endswith('TOOL_DEFINITION')]
-    assert len(names)==14
+    assert len(names)==15
     for name in names:
         value=getattr(catalog,name)
         assert getattr(bt,name) is value

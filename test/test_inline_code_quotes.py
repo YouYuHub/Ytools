@@ -4,6 +4,7 @@
 cmd 单引号静默、; 链式定界。含纯函数单测与真实执行矩阵（严格断言精确输出）。
 """
 
+import json
 import unittest
 
 from factory.agent_runtime import builtin_tools as bt
@@ -148,11 +149,19 @@ class RewriteContentTests(unittest.TestCase):
             'python -c "print(\\"x\\")"; Write-Output done', 'powershell')
         self.assertIn('; Write-Output done', new_cmd)
 
-    def test_rewrite_rejects_multiline_semicolon(self):
-        # 多行 + ; 仍拒绝（定界歧义）
+    def test_rewrite_multiline_semicolon(self):
+        # 多行 + 无引号分号尾部：改写（尾部原样保留）
+        cmd = 'python -c "print(1)\nprint(2)" ; echo done'
+        new_cmd, notes = bt._rewrite_inline_code_to_script(cmd, 'powershell')
+        self.assertNotEqual(new_cmd, cmd)
+        self.assertTrue(new_cmd.rstrip().endswith('; echo done'))
+        self.assertTrue(notes)
+
+    def test_rewrite_rejects_swallowed_trailing(self):
+        # 尾部带引号段：贪心会吞并，AST 校验拦截后拒绝执行
         with self.assertRaisesRegex(ValueError, '命令未执行'):
             bt._rewrite_inline_code_to_script(
-                'python -c "print(1)\nprint(2)" ; echo done', 'powershell')
+                'python -c "print(1)\nprint(2)" ; echo "done"', 'powershell')
 
     def test_rewrite_ignores_semicolon_cmd(self):
         # cmd 里 ; 不是分隔符：单行不断言改写，仅不断言崩溃即可覆盖分支
@@ -219,3 +228,50 @@ class InlineCodeExecMatrixTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class InlineSemicolonMultilineTests(unittest.TestCase):
+    """PS 多行 + `;` 链式：截图原案回归（补丁脚本打补丁后运行）。"""
+
+    def test_ps_multiline_triplequote_semicolon_chain(self):
+        import tempfile
+        from pathlib import Path
+
+        parts = [
+            "python -c \"",
+            "import io",
+            "p='_smoke.py'; s=io.open(p,encoding='utf-8').read()",
+            "s=s.replace('''class _C:",
+            "    def __init__(self, *a, **k): pass''','''class _C:",
+            "    def __init__(self, *a, **k): pass",
+            "    def extra(self): return 1''')",
+            "io.open(p,'w',encoding='utf-8').write(s); print('patched')",
+            "",
+        ]
+        command = "\n".join(parts) + "\"; Write-Output done"
+        with tempfile.TemporaryDirectory() as tmp:
+            smoke = Path(tmp) / "_smoke.py"
+            smoke.write_text(
+                "class _C:\n    def __init__(self, *a, **k): pass\n", encoding="utf-8")
+            r = bt.try_execute_builtin_command_tool("run_command", {
+                "command": command, "shell": "powershell",
+                "work_dir": tmp, "timeout_seconds": 60,
+                "_session_id": "quote-semicolon-test"})
+            out = (r.get("output", "") or "").strip().replace("\r\n", "\n")
+            self.assertEqual(out, "patched\ndone")
+            self.assertIn("exit=0", r.get("message", ""))
+            self.assertIn("def extra(self)", smoke.read_text(encoding="utf-8"))
+
+    def test_ps_multiline_quoted_trailing_still_rejected(self):
+        r = bt.try_execute_builtin_command_tool("run_command", {
+            "command": "python -c \"print(1)\nprint(2)\" ; echo \"done\"",
+            "shell": "powershell", "timeout_seconds": 60,
+            "_session_id": "quote-semicolon-test"})
+        self.assertIn("命令未执行", json.dumps(r, ensure_ascii=False))
+
+    def test_cmd_multiline_semicolon_still_rejected(self):
+        r = bt.try_execute_builtin_command_tool("run_command", {
+            "command": "python -c \"print(1)\nprint(2)\" ; echo done",
+            "shell": "cmd", "timeout_seconds": 60,
+            "_session_id": "quote-semicolon-test"})
+        self.assertIn("命令未执行", json.dumps(r, ensure_ascii=False))

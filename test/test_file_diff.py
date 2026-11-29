@@ -202,6 +202,14 @@ def test_formatters_use_private_model_summary_and_keep_ui_diff_separate():
         assert "_file_diff" not in formatted
 
 
+def test_formatters_strip_resync_signal():
+    """终端补记信号 _file_history_resync 不进模型上下文（只走 SSE 顶级标记）。"""
+    payload = {"message": "ok", "_file_history_resync": {"recorded": 2}}
+    for formatted in (_format_tool_result(payload), _format_result_text(payload)):
+        assert "_file_history_resync" not in formatted
+        assert json.loads(formatted) == {"message": "ok"}
+
+
 def test_edit_file_returns_compact_novel_diff(tmp_path):
     target = tmp_path / "inline.py"
     target.write_text("prefix OLD suffix" + chr(10), encoding="utf-8")

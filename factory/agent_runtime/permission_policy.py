@@ -87,7 +87,7 @@ def plan_tool(name, args, context, *, server=None, original_name=None):
         paths.append(args[field])
     elif name == "read_media":
         from factory.agent_runtime.builtin_tools import normalize_read_media_args
-        refs, _, error, _, _ = normalize_read_media_args(args)
+        refs, _, error, _, _, _, _ = normalize_read_media_args(args)
         if error:
             raise ValueError(error)
         normalized = []

@@ -285,3 +285,21 @@ def test_permissions_global_query_needs_no_session(accounts):
     assert body["session_mode"] is None and body["mode"] == body["global_mode"]
     assert first.get("/chat_config/permissions", params={"session_id": "ghost-session"}).status_code == 404
     assert first.get("/chat_config/permissions", params={"session_id": "chat-a"}).status_code == 200
+
+
+def test_round_diff_endpoints_registered_and_owner_scoped(accounts):
+    # 轮次汇总只读接口必须在中间件登记（曾漏登记导致全会话 404，
+    # 前端按钮与轮底汇总块全部不显示）；未登记 ID 读宽限返回空，
+    # 他人会话仍 404（不泄露存在性）。
+    _, _, _, (first, second, _), _ = accounts
+    mine = first.get("/file_diff/rounds_touched", params={"session_id": "chat-a"})
+    assert mine.status_code == 200, mine.text
+    assert mine.json() == {"rounds": []}
+    detail = first.get("/file_diff/round_diff", params={"session_id": "chat-a", "round": 1})
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["files"] == []
+    fresh = "brand-new-session-id"
+    assert first.get("/file_diff/rounds_touched", params={"session_id": fresh}).json() == {"rounds": []}
+    assert first.get("/file_diff/round_diff", params={"session_id": fresh, "round": 1}).status_code == 200
+    assert first.get("/file_diff/rounds_touched", params={"session_id": "chat-b"}).status_code == 404
+    assert second.get("/file_diff/round_diff", params={"session_id": "chat-a", "round": 1}).status_code == 404

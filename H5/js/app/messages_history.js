@@ -144,6 +144,10 @@
         if (loadOlderState.button)
             loadOlderState.button.classList.toggle("is-hidden", loadOlderState.start === 0);
         active.userNode = null;
+        // 回放裁剪撤掉了整轮 DOM（含用量行等锚点）：轮底汇总块无 data-history-index
+        // 不会被上段移除，显式同步一次清掉失锚块并重摆位置
+        if (App.roundDiff && typeof App.roundDiff.syncBlocks === "function")
+            App.roundDiff.syncBlocks();
     }
     // 欠账记录：渲染它需要其配对记录位于同段更早位置——toolResult 依赖同名
     // tool 调用；压缩 done/aborted 依赖 start（interrupted 中断态独立展示，

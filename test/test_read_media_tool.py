@@ -109,7 +109,7 @@ class NormalizeArgsTests(unittest.TestCase):
     """normalize_read_media_args 参数规整。"""
 
     def test_strips_media_scheme_and_dedupes(self):
-        references, quality, error, _s, _e = bt.normalize_read_media_args({
+        references, quality, error, _s, _e, _ft, _fs = bt.normalize_read_media_args({
             "references": ["media://a.png", " media://a.png ", "media://b.jpg", ""],
         })
         self.assertEqual(references, ["media://a.png", "media://b.jpg"])
@@ -117,58 +117,99 @@ class NormalizeArgsTests(unittest.TestCase):
         self.assertIsNone(error)
 
     def test_single_string_wrapped(self):
-        references, _q, error, _s, _e = bt.normalize_read_media_args({"references": "media://a.png"})
+        references, _q, error, _s, _e, _ft, _fs = bt.normalize_read_media_args({"references": "media://a.png"})
         self.assertEqual(references, ["media://a.png"])
         self.assertIsNone(error)
 
     def test_quality_bounds(self):
-        _, quality, error, _s, _e = bt.normalize_read_media_args({"references": ["media://a.png"], "quality": 50})
+        _, quality, error, _s, _e, _ft, _fs = bt.normalize_read_media_args({"references": ["media://a.png"], "quality": 50})
         self.assertEqual(quality, 50)
         self.assertIsNone(error)
-        _, _, error, _, _ = bt.normalize_read_media_args({"references": ["media://a.png"], "quality": 49})
+        _, _, error, _, _, _, _ = bt.normalize_read_media_args({"references": ["media://a.png"], "quality": 49})
         self.assertIn("超出范围", error)
-        _, _, error, _, _ = bt.normalize_read_media_args({"references": ["media://a.png"], "quality": 101})
+        _, _, error, _, _, _, _ = bt.normalize_read_media_args({"references": ["media://a.png"], "quality": 101})
         self.assertIn("超出范围", error)
-        _, _, error, _, _ = bt.normalize_read_media_args({"references": ["media://a.png"], "quality": "abc"})
+        _, _, error, _, _, _, _ = bt.normalize_read_media_args({"references": ["media://a.png"], "quality": "abc"})
         self.assertIn("无效", error)
 
     def test_time_range_validation(self):
         # 合法区间：透传
-        _r, _q, error, start, end = bt.normalize_read_media_args({
+        _r, _q, error, start, end, _ft, _fs = bt.normalize_read_media_args({
             "references": ["media://v.mp4"], "start_time": 1.5, "end_time": 30.25,
         })
         self.assertIsNone(error)
         self.assertEqual(start, 1.5)
         self.assertEqual(end, 30.25)
         # 仅 start：end 缺省由加载内核按上限截断
-        _r, _q, error, start, end = bt.normalize_read_media_args({
+        _r, _q, error, start, end, _ft, _fs = bt.normalize_read_media_args({
             "references": ["media://v.mp4"], "start_time": 10,
         })
         self.assertIsNone(error)
         self.assertEqual(start, 10.0)
         self.assertIsNone(end)
         # end < start：参数错误
-        _r, _q, error, _, _ = bt.normalize_read_media_args({
+        _r, _q, error, _, _, _, _ = bt.normalize_read_media_args({
             "references": ["media://v.mp4"], "start_time": 5, "end_time": 2,
         })
         self.assertIn("小于", error)
         # 非数字/负数：参数错误
-        _r, _q, error, _, _ = bt.normalize_read_media_args({
+        _r, _q, error, _, _, _, _ = bt.normalize_read_media_args({
             "references": ["media://v.mp4"], "start_time": "abc",
         })
         self.assertIn("无效", error)
-        _r, _q, error, _, _ = bt.normalize_read_media_args({
+        _r, _q, error, _, _, _, _ = bt.normalize_read_media_args({
             "references": ["media://v.mp4"], "end_time": -1,
         })
         self.assertIn("不能为负", error)
 
+    def test_frame_params_validation(self):
+        # 合法时刻表：透传
+        _r, _q, error, _s, _e, times, step = bt.normalize_read_media_args({
+            "references": ["media://v.mp4"], "frame_times": [1, 2.5, 3],
+        })
+        self.assertIsNone(error)
+        self.assertEqual(times, [1.0, 2.5, 3.0])
+        self.assertIsNone(step)
+        # 合法步长：透传
+        _r, _q, error, _s, _e, times, step = bt.normalize_read_media_args({
+            "references": ["media://v.mp4"], "frame_step": 1.0,
+        })
+        self.assertIsNone(error)
+        self.assertIsNone(times)
+        self.assertEqual(step, 1.0)
+        # 互斥
+        _r, _q, error, _, _, _, _ = bt.normalize_read_media_args({
+            "references": ["media://v.mp4"], "frame_times": [1.0], "frame_step": 1.0,
+        })
+        self.assertIn("互斥", error)
+        # 非法：空数组/非数字/负数/零步长/超上限
+        for bad in ({"frame_times": []}, {"frame_times": "1"},
+                    {"frame_times": [1.0, "x"]}, {"frame_times": [-1.0]},
+                    {"frame_step": 0}, {"frame_step": -2}, {"frame_step": "x"},
+                    {"frame_times": [float(i) for i in range(17)]}):
+            _r, _q, error, _, _, _, _ = bt.normalize_read_media_args(
+                {"references": ["media://v.mp4"], **bad})
+            self.assertIsNotNone(error, bad)
+
+    def test_frame_params_injected_key(self):
+        base = bt._media_injected_key("media://v.mp4", None, None)
+        self.assertEqual(base, "media://v.mp4")
+        keyed = bt._media_injected_key("media://v.mp4", None, None, [1.0, 2.0], None)
+        stepped = bt._media_injected_key("media://v.mp4", 0.0, 6.0, None, 2.0)
+        self.assertNotEqual(keyed, base)
+        self.assertNotEqual(stepped, base)
+        self.assertNotEqual(keyed, stepped)
+        # 同参数稳定
+        self.assertEqual(
+            keyed, bt._media_injected_key("media://v.mp4", None, None, [2.0, 1.0], None))
+
     def test_empty_references_rejected(self):
-        _, _, error, _, _ = bt.normalize_read_media_args({"references": []})
+        _, _, error, _, _, _, _ = bt.normalize_read_media_args({"references": []})
         self.assertIn("不能为空", error)
-        _, _, error, _, _ = bt.normalize_read_media_args({"references": 123})
+        _, _, error, _, _, _, _ = bt.normalize_read_media_args({"references": 123})
         self.assertIn("无效", error)
         # 单个字符串自动包列表（宽容处理，不算错误）
-        references, _, error, _, _ = bt.normalize_read_media_args({"references": "not-a-list"})
+        references, _, error, _, _, _, _ = bt.normalize_read_media_args({"references": "not-a-list"})
         self.assertEqual(references, ["not-a-list"])
         self.assertIsNone(error)
 

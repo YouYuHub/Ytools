@@ -330,6 +330,10 @@ window.App = window.App || {};
             return;
         lastNotedSession = state.sessionId;
         refreshBadge(undefined, true); // 会话切换是数据变更源：强制刷新不受节流限制
+        // 轮次改动按钮缓存同源失效（单点覆盖四个调用方）
+        if (App.roundDiff && typeof App.roundDiff.noteSessionChanged === "function") {
+            App.roundDiff.noteSessionChanged();
+        }
     }
     /**
      * 标记驱动的条件刷新（focus / 可见性恢复兜底路径）：仅当存在未消费的

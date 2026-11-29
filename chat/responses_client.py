@@ -11,7 +11,7 @@ from datetime import timezone
 
 from .protocols import responses_store
 from .protocols.responses import endpoint, normalize_response, ResponsesStream, response_mode
-from .protocols.responses_content import native_input_items
+from .protocols.responses_content import estimate_native_tokens, native_input_items
 from .protocols.errors import ResponsesProtocolError, ResponsesUpstreamError
 from .responses_transport import AsyncClient, SyncClient, Stopped
 
@@ -229,7 +229,6 @@ def _commit(request, record, response):
 
 
 def _precheck(payload, state, config):
-    from factory.agent_runtime.chat_runtime import estimate_text_tokens
     maximum = config.get("maxInputTokens") or config.get("max_input_tokens")
     if not maximum:
         return
@@ -245,11 +244,14 @@ def _precheck(payload, state, config):
                 # Remote usage includes hidden reasoning. Ciphertext length does
                 # not measure its rendered context; never tokenize opaque bytes.
                 estimated = int(usage["input_tokens"]) + int(usage.get("output_tokens") or 0)
-                estimated += estimate_text_tokens([payload.get("input"), payload.get("instructions"), payload.get("tools")])
+                estimated += estimate_native_tokens([payload.get("input"), payload.get("instructions"), payload.get("tools")])
     else:
         window = payload.get("input") or []
         if not any(item.get("type") in {"reasoning", "compaction"} for item in window):
-            estimated = estimate_text_tokens([window, payload.get("instructions"), payload.get("tools")])
+            # 媒体感知估算：图片/文件 base64 与推理密文按固定占位，不逐字节计
+            # token——否则压缩后（推理项被摘要掉、skip 失效）几 MB 的视频帧图片
+            # 会被估成数百万 token 而误报超窗、中断任务（裸估算已移入估算器）。
+            estimated = estimate_native_tokens([window, payload.get("instructions"), payload.get("tools")])
     if estimated is not None:
         if estimated >= int(maximum):
             raise ResponsesProtocolError("Responses 远端上下文预估超出模型窗口，请压缩或重新同步")
@@ -274,9 +276,8 @@ def remote_compaction_needed(request, config, state, pending):
     usage = raw.get("usage") or {}
     if usage.get("input_tokens") is None or any(item.get("type") == "compaction" for item in raw.get("output") or []):
         return False
-    from factory.agent_runtime.chat_runtime import estimate_text_tokens
     from factory.agent_runtime.context_compaction import load_context_compaction_settings
-    estimated = int(usage["input_tokens"]) + int(usage.get("output_tokens") or 0) + estimate_text_tokens(pending)
+    estimated = int(usage["input_tokens"]) + int(usage.get("output_tokens") or 0) + estimate_native_tokens(pending)
     ratio = load_context_compaction_settings().trigger_ratio
     return estimated >= int(maximum) * ratio
 

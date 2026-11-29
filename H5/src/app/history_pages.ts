@@ -71,7 +71,9 @@
   }
   function repaint(saved: any, targetRound: number | null): void {
     const savedAnchor = anchor(), all = records(saved);
-    const live = Array.from<any>(chatInner.children).filter(node => !node.hasAttribute("data-history-index") && !node.matches(".qnav-load-older,.process-group-summary"));
+    // 实时节点暂存：轮底改动汇总是派生视图（无 data-history-index 但有 data-round），
+    // 随重绘由 roundDiff 按轮次重建——暂存它会在重绘后与新建块重复并堆在末尾。
+    const live = Array.from<any>(chatInner.children).filter(node => !node.hasAttribute("data-history-index") && !node.matches(".qnav-load-older,.process-group-summary,.round-diff-inline"));
     if (App.historyScroll) App.historyScroll.beforeRender();
     const at = targetRound ? all.findIndex(r => Number(r.round) === targetRound) : savedAnchor ? all.indexOf(savedAnchor.record) : 0;
     chatInner.replaceChildren();

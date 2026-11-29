@@ -1003,9 +1003,11 @@
         // （防抖合并，流式期间多次结果只产生一次请求）
         if (state.sessionId === sessionId) {
           App.scheduleContextTokenStatsRefresh(App.CONTEXT_STATS_EVENT_DEBOUNCE_MS, sessionId);
-          // V2 文件版本链：仅文件写型工具结果触发徽标刷新（防抖）；
-          // 其它工具（搜索/命令/ask_user/todo 等）不产生版本链变更，不请求
-          if (FILE_BADGE_TOOLS.indexOf(tr.function_name) >= 0) {
+          // V2 文件版本链：文件写型工具结果触发徽标刷新（防抖）；终端工具
+          // （run_command/poll/stop）在补记 external 版本后随 tool_return 携带
+          // file_history_touched 标记，同样触发刷新——否则终端改动的文件
+          // 链更新了，前端却要等切会话/聚焦才显示；其它工具不产生版本链变更，不请求
+          if (FILE_BADGE_TOOLS.indexOf(tr.function_name) >= 0 || (tr && tr.file_history_touched === true)) {
             scheduleFileChangesBadgeRefresh(sessionId);
           }
         }

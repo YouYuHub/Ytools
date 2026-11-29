@@ -218,3 +218,50 @@ def convert_messages(messages, session_id=None, *, delta=False, replay_config=No
                 repaired.append(item)
         items = repaired
     return items
+
+
+def _redact_native_blobs(node, counter):
+    """复制原生 items 并把不透明字节替换为短占位（返回副本，原对象不动）。
+
+    服务商对媒体按固定费率计费、不对 base64 字节逐字符计 token，推理密文
+    长度更不代表渲染上下文——逐字节估算会把几 MB 的图片/密文算成数百万
+    token（实测 2MB 窗口被估成 52 万，43MB 请求实际仅计费 44.6 万）。
+    只处理结构化媒体字段；纯文本（含工具文本输出、arguments）原样保留，
+    真正的文本超窗仍会被预检拦下。
+    """
+    if isinstance(node, dict):
+        kind = node.get("type")
+        kind = kind if isinstance(kind, str) else ""
+        redacted = {}
+        for key, value in node.items():
+            if (kind == "input_image" and key == "image_url"
+                    and isinstance(value, str) and value.startswith("data:")):
+                counter[0] += 1
+                redacted[key] = "<redacted-image>"
+            elif (kind == "input_file" and key == "file_data"
+                    and isinstance(value, str) and value.startswith("data:")):
+                counter[0] += 1
+                redacted[key] = "<redacted-file>"
+            elif (kind in {"reasoning", "compaction"} and key == "encrypted_content"
+                    and isinstance(value, str)):
+                counter[0] += 1
+                redacted[key] = "<redacted-cipher>"
+            else:
+                redacted[key] = _redact_native_blobs(value, counter)
+        return redacted
+    if isinstance(node, list):
+        return [_redact_native_blobs(item, counter) for item in node]
+    return node
+
+
+def estimate_native_tokens(value):
+    """原生 Responses items 的窗口估算：媒体/密文按固定占位，其余按文本。
+
+    占位口径与 chat 路径 MULTIMODAL_PART_PLACEHOLDER_TOKENS 一致（单源复用）。
+    供 _precheck / remote_compaction_needed 使用，替代裸 estimate_text_tokens。
+    """
+    from factory.agent_runtime.chat_runtime import (
+        MULTIMODAL_PART_PLACEHOLDER_TOKENS, estimate_text_tokens)
+    counter = [0]
+    redacted = _redact_native_blobs(value, counter)
+    return estimate_text_tokens(redacted) + counter[0] * MULTIMODAL_PART_PLACEHOLDER_TOKENS

@@ -11,7 +11,7 @@
     <!-- 先设置 data-theme，避免首屏闪烁 -->
     <script src="js/theme.js?v=56818aca26c4"></script>
     <script defer src="js/select_menu.js?v=6a5daba7f4f7"></script>
-    <link rel="stylesheet" href="css/main.css?v=18f55a57403d">
+    <link rel="stylesheet" href="css/main.css?v=b3beb402793b">
     <!-- KaTeX 数学公式渲染：CSS 需在 main.css 之后加载（字体相对路径 fonts/…） -->
     <link rel="stylesheet" href="js/vendor/katex/katex.min.css?v=50d9c78e03da">
 </head>
@@ -668,6 +668,22 @@
         </section>
     </div>
 
+    <!-- 轮次文件改动汇总（只读）：用户消息操作栏「改动」按钮打开，无任何写操作 -->
+    <div class="tool-modal hidden" id="roundDiffModal" aria-hidden="true">
+        <div class="tool-modal-backdrop" id="roundDiffBackdrop"></div>
+        <section class="tool-modal-dialog round-diff-dialog" role="dialog" aria-modal="true" aria-labelledby="roundDiffTitle">
+            <header class="tool-modal-head">
+                <h2 id="roundDiffTitle">本轮文件改动</h2>
+                <button class="icon-btn" id="roundDiffClose" title="关闭">
+                    <svg class="icon" viewBox="0 0 24 24">
+                        <path d="M6 6l12 12M18 6 6 18" />
+                    </svg>
+                </button>
+            </header>
+            <div class="round-diff-body" id="roundDiffBody"></div>
+        </section>
+    </div>
+
     <div class="confirm-modal hidden" id="deleteModal" aria-hidden="true">
         <div class="confirm-modal-backdrop" id="deleteModalBackdrop"></div>
         <section class="confirm-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="deleteModalTitle">
@@ -1094,7 +1110,7 @@
 
     <div class="toast-wrap" id="toastWrap"></div>
 
-    <script defer src="js/api.js?v=6a5d6b6a378d"></script>
+    <script defer src="js/api.js?v=c43c69a42a0b"></script>
     <script defer src="js/file_history_sync.js?v=a17f0a7c3cd4"></script>
     <script defer src="js/vendor/prism/prism-core.min.js?v=e2624d4f66cc"></script>
     <script defer src="js/vendor/prism/prism-clike.min.js?v=c76ba4e24093"></script>
@@ -1151,7 +1167,7 @@
     <script defer src="js/app/core.js?v=8e2e27a60b12"></script>
     <!-- 引用交互（选区操作浮层/草稿入口/气泡卡片）：解构 App.$ 需在 core 之后加载 -->
     <script defer src="js/app/quotes.js?v=3e378d638300"></script>
-    <script defer src="js/app/sessions.js?v=abeddce6348c"></script>
+    <script defer src="js/app/sessions.js?v=9317e0e83a4c"></script>
     <script defer src="js/app/account_panel.js?v=352493c098c5"></script>
     <script defer src="js/app/session_archives.js?v=cc01e499fc8b"></script>
     <script defer src="js/app/history_search.js?v=17e2717689eb"></script>
@@ -1165,21 +1181,21 @@
     <script defer src="js/app/permissions.js?v=e8f1b4431995"></script>
     <script defer src="js/history_scroll_model.js?v=ac6b516e5fa9"></script>
     <script defer src="js/app/process_groups.js?v=856e9b1fcd29"></script>
-    <script defer src="js/app/round_fold.js?v=fd482e8863a7"></script>
+    <script defer src="js/app/round_fold.js?v=b140a5343ed6"></script>
     <script defer src="js/app/message_diff.js?v=4713a0f99548"></script>
-    <script defer src="js/app/messages_history.js?v=983c84dae764"></script>
+    <script defer src="js/app/messages_history.js?v=19b5ea9ee706"></script>
     <script defer src="js/app/messages_render.js?v=16fe12f95a58"></script>
-    <script defer src="js/app/messages_edit.js?v=2e541c23d455"></script>
+    <script defer src="js/app/messages_edit.js?v=22a793b6fe8c"></script>
     <script defer src="js/app/messages_tools.js?v=a0b830ea84ec"></script>
     <script defer src="js/app/messages_widgets.js?v=0621b88ac3ba"></script>
     <script defer src="js/app/messages_canvas.js?v=7563ab59bdbb"></script>
     <script defer src="js/app/messages_tables.js?v=f6aaf00ad4f5"></script>
     <script defer src="js/app/messages_nav.js?v=a2650b7d9086"></script>
-    <script defer src="js/app/history_scroll.js?v=a52d1ec4ec74"></script>
-    <script defer src="js/app/history_pages.js?v=8a16ed7b499d"></script>
+    <script defer src="js/app/history_scroll.js?v=d48c2fc272de"></script>
+    <script defer src="js/app/history_pages.js?v=9c83ae18b59a"></script>
     <script defer src="js/app/history.js?v=4c344470a8be"></script>
     <script defer src="js/app/compaction.js?v=6b90118de83a"></script>
-    <script defer src="js/app/builtin.js?v=1df111011e7d"></script>
+    <script defer src="js/app/builtin.js?v=19eb6e9391c5"></script>
     <script defer src="js/app/user_profile.js?v=d628fb7a9d80"></script>
     <script defer src="js/app/media.js?v=a043d5d64ceb"></script>
     <script defer src="js/app/skills.js?v=ed4ec4fad6b2"></script>
@@ -1194,9 +1210,10 @@
     <script defer src="js/task_state.js?v=e1fc1594e65a"></script>
     <script defer src="js/app/session_activity.js?v=9f11724ef86d"></script>
     <script defer src="js/app/task_status.js?v=2051756f3359"></script>
-    <script defer src="js/app/stream_pipeline.js?v=b58d4a623a2d"></script>
-    <script defer src="js/app/chat.js?v=111f7e0c7a8e"></script>
-    <script defer src="js/app/filehistory.js?v=3ec771da0491"></script>
+    <script defer src="js/app/stream_pipeline.js?v=bbde9be295f3"></script>
+    <script defer src="js/app/chat.js?v=58cd51830d55"></script>
+    <script defer src="js/app/filehistory.js?v=44a52b1c5b42"></script>
+    <script defer src="js/app/round_diff.js?v=562907c2074d"></script>
     <script defer src="js/app/terminals.js?v=193e10002f6d"></script>
     <script defer src="js/app/task_costs.js?v=99bdecf5a8bb"></script>
     <script defer src="js/app/slash_commands.js?v=091364aa4ce4"></script>

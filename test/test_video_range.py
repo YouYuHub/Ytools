@@ -287,5 +287,146 @@ def _imageio_ok():
         return False
 
 
+def _make_test_mp4(path: Path, seconds: float = 10.0) -> bool:
+    """ffmpeg lavfi 生成固定测试视频（testsrc，10fps）；失败返回 False。"""
+    import subprocess
+
+    ffmpeg = fm._locate_ffmpeg()
+    if ffmpeg is None:
+        return False
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-y", "-f", "lavfi", "-i",
+             f"testsrc=duration={seconds}:size=96x64:rate=10",
+             "-pix_fmt", "yuv420p", str(path)],
+            capture_output=True, timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and path.is_file() and path.stat().st_size > 0
+
+
+class VideoExplicitFramesTests(unittest.TestCase):
+    """显式取帧：frame_times 时刻表 / frame_step 等差步长（依赖 ffmpeg）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.has_ffmpeg = fm._locate_ffmpeg() is not None
+
+    def _mp4(self, folder: str, name: str = "v.mp4", seconds: float = 10.0) -> Path:
+        if not self.has_ffmpeg:
+            self.skipTest("需要可用的 ffmpeg")
+        src = Path(folder) / name
+        if not _make_test_mp4(src, seconds):
+            self.skipTest("测试视频生成失败")
+        return src
+
+    def test_frame_times_montage(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = self._mp4(folder)
+            cache = Path(folder) / "cache"
+            built = fm._build_video_frames_sheet(
+                src, cache, None, None, None, None, frame_times=[1.0, 2.0, 3.0])
+            self.assertIsNone(built.get("error"), built.get("error"))
+            self.assertEqual(built["kind"], "image")
+            self.assertEqual(built["converted"]["frame_times"], [1.0, 2.0, 3.0])
+            self.assertEqual(built["converted"]["frame_mode"], "explicit")
+            self.assertIn("指定时刻", built["caption"])
+            self.assertIn("1s", built["caption"])
+            sheets = list(cache.glob("*.frames_*.jpg"))
+            self.assertEqual(len(sheets), 1)
+            self.assertIn("_t", sheets[0].name)  # 时刻表哈希进缓存键
+
+    def test_frame_step_expansion(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = self._mp4(folder)
+            cache = Path(folder) / "cache"
+            built = fm._build_video_frames_sheet(
+                src, cache, 0.0, 6.0, None, None, frame_step=2.0)
+            self.assertIsNone(built.get("error"), built.get("error"))
+            self.assertEqual(built["converted"]["frame_times"], [0.0, 2.0, 4.0])
+
+    def test_frame_times_out_of_range(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = self._mp4(folder)
+            cache = Path(folder) / "cache"
+            built = fm._build_video_frames_sheet(
+                src, cache, None, None, None, None, frame_times=[1.0, 99.0])
+            self.assertIn("超出视频时长", built.get("error", ""))
+
+    def test_frame_params_mutual_exclusion(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = self._mp4(folder)
+            cache = Path(folder) / "cache"
+            built = fm._build_video_frames_sheet(
+                src, cache, None, None, None, None,
+                frame_times=[1.0], frame_step=1.0)
+            self.assertIn("互斥", built.get("error", ""))
+
+    def test_frame_count_caps(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = self._mp4(folder)
+            cache = Path(folder) / "cache"
+            many = [float(i) * 0.5 for i in range(17)]
+            built = fm._build_video_frames_sheet(
+                src, cache, None, None, None, None, frame_times=many)
+            self.assertIn("超过单次上限", built.get("error", ""))
+            built = fm._build_video_frames_sheet(
+                src, cache, 0.0, 10.0, None, None, frame_step=0.1)
+            self.assertIn("调大步长", built.get("error", ""))
+
+    def test_frames_force_mode_native_api(self):
+        # 原生接口 + 显式帧参数 → 强制帧模式（image 拼图，不再切视频）
+        with tempfile.TemporaryDirectory() as folder:
+            src = self._mp4(folder)
+            info = fm._media_model_part_from_path(
+                src, None, transcode_cache_dir=Path(folder) / "cache",
+                frame_times=[1.0, 2.0])
+            self.assertIsNone(info.get("error"), info.get("error"))
+            self.assertEqual(info["kind"], "image")
+            self.assertEqual(info["part"]["type"], "image_url")
+
+    def test_frames_rejected_for_image(self):
+        with tempfile.TemporaryDirectory() as folder:
+            img = Path(folder) / "a.png"
+            Image.new("RGB", (8, 8), (1, 2, 3)).save(img, format="PNG")
+            info = fm._media_model_part_from_path(
+                img, None, transcode_cache_dir=Path(folder) / "cache",
+                frame_times=[1.0])
+            self.assertIn("仅支持视频", info.get("error", ""))
+
+    def test_frames_cache_isolation(self):
+        # 同区间不同时刻表 → 不同缓存文件（互不串扰）
+        with tempfile.TemporaryDirectory() as folder:
+            src = self._mp4(folder)
+            cache = Path(folder) / "cache"
+            first = fm._build_video_frames_sheet(
+                src, cache, 0.0, 4.0, None, None, frame_times=[1.0, 2.0])
+            second = fm._build_video_frames_sheet(
+                src, cache, 0.0, 4.0, None, None, frame_times=[1.0, 3.0])
+            self.assertIsNone(first.get("error"))
+            self.assertIsNone(second.get("error"))
+            self.assertEqual(len(list(cache.glob("*.frames_*.jpg"))), 2)
+            self.assertEqual(first["converted"]["frame_times"], [1.0, 2.0])
+            self.assertEqual(second["converted"]["frame_times"], [1.0, 3.0])
+
+    def test_tool_end_to_end_frame_times(self):
+        # 工具全链路：schema 解析 → 加载 → 帧拼图（本地路径直读）
+        import tempfile as _tf
+
+        with _tf.TemporaryDirectory() as folder:
+            src = self._mp4(folder)
+            result = bt.execute_read_media(
+                {"references": [str(src)], "frame_times": [1.0, 5.0, 9.0]},
+                f"test_frames_e2e_{uuid.uuid4().hex[:8]}",
+            )
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(len(result["loaded"]), 1)
+            item = result["loaded"][0]
+            self.assertEqual(item["kind"], "image")
+            self.assertEqual(item["video"]["frame_times"], [1.0, 5.0, 9.0])
+            self.assertEqual(item["frame_times"], [1.0, 5.0, 9.0])
+
+
 if __name__ == "__main__":
     unittest.main()

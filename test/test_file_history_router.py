@@ -121,6 +121,30 @@ class FileHistoryRouterTests(unittest.TestCase):
         self.assertEqual(self.client.get(query+'&limit=1048577').status_code,422)
         self.assertEqual(self.client.get(query+'&offset=-1').status_code,422)
 
+    def test_rounds_touched_returns_per_round_summary(self):
+        resp = self.client.get(f"/file_diff/rounds_touched?session_id={_SESSION}")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["rounds"], [{"round": 1, "files": 2, "changes": 2}])
+
+    def test_round_diff_returns_net_diffs(self):
+        resp = self.client.get(f"/file_diff/round_diff?session_id={_SESSION}&round=1")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        data = resp.json()
+        self.assertEqual(data["round"], 1)
+        self.assertEqual(len(data["files"]), 2)
+        by_path = {item["display_path"]: item for item in data["files"]}
+        main = by_path[str(self.target)]
+        self.assertEqual(main["action"], "update")
+        self.assertIn("-a = 1", main["diff"])
+        self.assertIn("+a = 10", main["diff"])
+        empty = self.client.get(f"/file_diff/round_diff?session_id={_SESSION}&round=9")
+        self.assertEqual(empty.status_code, 200, empty.text)
+        self.assertEqual(empty.json()["files"], [])
+
+    def test_round_diff_rejects_invalid_round(self):
+        resp = self.client.get(f"/file_diff/round_diff?session_id={_SESSION}&round=0")
+        self.assertEqual(resp.status_code, 400, resp.text)
+
 
 if __name__ == "__main__":
     unittest.main()

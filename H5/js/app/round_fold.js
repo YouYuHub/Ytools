@@ -20,8 +20,10 @@
         ".notice-bar, .process-group-summary, .msg-time, .round-usage";
     // 永不折叠：用户节点/压缩条（会话级）/提问卡（可交互）/加载钮/自家头/隐藏节点/轮容器
     // （用量行单独处理：每轮只保留最后一条，其余随折叠内容隐藏）
+    // 轮底文件改动汇总块（.round-diff-inline）同样永不折叠：它是轮底常驻摘要，
+    // 收进折叠就失去了"每轮底部一眼可见"的意义（其类本就不在成员口径内，此处显式声明防回归）。
     var EXCLUDE_SELECTOR = ".msg-user, .compaction-bar, .ask-block, " +
-        ".qnav-load-older, .round-fold-summary, .history-live-hidden, .msg, .live-round-timer";
+        ".qnav-load-older, .round-fold-summary, .history-live-hidden, .msg, .live-round-timer, .round-diff-inline";
     // 记录级成员口径（estimateHeights/windowBounds 用，与 DOM 口径对齐）：
     // user/usage/compaction 永不折叠；toolResult/approval 无独立节点（已按 0 计）
     var MEMBER_KINDS = { think: true, tool: true, agentBlock: true, notice: true, assistant: true };

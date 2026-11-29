@@ -83,9 +83,10 @@
   };
 
   // V2 文件版本链徽标刷新（防抖）：文件工具结果到达后延迟拉一次统计。
-  // 仅文件写型工具才可能产生版本链变更（版本链 tool 角色=write_file/edit_file/
-  // sub_agent.*）——搜索/命令/问答等工具结果不再触发 /file_diff/list 请求，
-  // 避免多工具任务期间每个工具结果一次接口调用的风暴
+  // 文件写型工具（版本链 tool 角色=write_file/edit_file/sub_agent.*）的结果
+  // 直接触发；终端工具仅在补记 external 版本后（tool_return.file_history_touched）
+  // 触发——搜索/问答等工具结果不触发 /file_diff/list 请求，避免多工具任务期间
+  // 每个工具结果一次接口调用的风暴
   let fileChangesTimer: any = null;
   const FILE_BADGE_TOOLS = ["write_file", "edit_file", "apply_patch", "sub_agent"];
   function scheduleFileChangesBadgeRefresh(sessionId: any) {
@@ -96,6 +97,10 @@
       if (App.fileHistory && typeof App.fileHistory.refreshBadge === "function") {
         // 工具结果是数据变更源：force 不受 refreshBadge 的节流窗口限制
         App.fileHistory.refreshBadge(undefined, true);
+      }
+      // 轮次改动按钮同源刷新（内部节流，不跟随每次工具结果请求）
+      if (App.roundDiff && typeof App.roundDiff.noteFileChanged === "function") {
+        App.roundDiff.noteFileChanged();
       }
     }, 400);
   }

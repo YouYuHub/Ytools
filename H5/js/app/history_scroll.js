@@ -24,8 +24,10 @@
     }
     function roots() { return Array.from(chatInner.children).filter((node) => !node.classList.contains("qnav-load-older") && !node.classList.contains("history-live-hidden") && !node.classList.contains("is-process-hidden") && !node.classList.contains("is-roundfold-hidden")); }
     function rememberTail() {
-        // 过程标题/轮折叠头是派生节点，由分组模块重建；缓存它会在窗口切换后恢复失效标题。
-        const nodes = Array.from(chatInner.children).filter((node) => !node.hasAttribute("data-history-index") && !node.matches(".qnav-load-older, .process-group-summary, .round-fold-summary"));
+        // 过程标题/轮折叠头/轮底改动汇总是派生节点，由各自模块重建；缓存它会在
+        // 窗口切换后恢复失效标题（改动汇总块还会被当成实时尾部拖到底部并与重建
+        // 块重复）。只收真正的实时节点（直播容器/提问气泡等）。
+        const nodes = Array.from(chatInner.children).filter((node) => !node.hasAttribute("data-history-index") && !node.matches(".qnav-load-older, .process-group-summary, .round-fold-summary, .round-diff-inline"));
         if (nodes.every((node) => tailNodes.has(node)))
             return;
         // 后加入的提问/过程摘要可能插在已记录节点之前，按相邻节点保存顺序。
@@ -102,8 +104,10 @@
         // 当前流可能已被 restoreActiveStream 提前挂回；旧轮次若只追加缺失节点，
         // 就会跑到最新回复之后。把保存的实时尾部按时间顺序恢复为完整的后缀。
         // （中部直播轮已在上面原位恢复，不参与尾部比对/移动。）
+        // 尾部比对忽略派生头与轮底改动汇总块：后者由 roundDiff 按轮次锚点定位，
+        // 计入后缀比对会误判失配、把实时节点反复搬到汇总块下方。
         const tailOnly = nodes.filter((node) => !node._liveMidway);
-        const mounted = Array.from(chatInner.children).filter((node) => !node.classList.contains("process-group-summary") && !node.classList.contains("round-fold-summary")).slice(-tailOnly.length);
+        const mounted = Array.from(chatInner.children).filter((node) => !node.classList.contains("process-group-summary") && !node.classList.contains("round-fold-summary") && !node.classList.contains("round-diff-inline")).slice(-tailOnly.length);
         if (tailOnly.length && tailOnly.some((node, index) => mounted[index] !== node)) {
             tailOnly.forEach((node) => chatInner.appendChild(node));
             changed = true;
@@ -111,6 +115,10 @@
         }
         if (changed && App.processGroups)
             App.processGroups.sync(chatInner);
+        // 实时尾部搬动后轮底汇总块可能错位（落在被搬节点上方）：立即按轮次锚点
+        // 重摆（幂等、无改动时零 DOM 操作，不会与本次恢复形成循环）。
+        if (changed && App.roundDiff && typeof App.roundDiff.syncBlocks === "function")
+            App.roundDiff.syncBlocks();
         // 历史窗口先重建导航、随后才补回未入历史快照的实时轮次。必须在补回后
         // 再同步一次，否则任务虽已显示，导航仍停在旧快照的最后一个问题。
         if (questionsChanged && App.rebuildQnav)

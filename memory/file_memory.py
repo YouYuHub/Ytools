@@ -3,6 +3,7 @@
 # 标准库
 from util.text_encoding import decode_text
 import base64
+import hashlib
 import json
 import re
 import subprocess
@@ -1409,6 +1410,9 @@ _VIDEO_FRAMES_SHEET_COUNT = 6
 _VIDEO_FRAMES_SHEET_COLS = 3
 _VIDEO_FRAMES_CELL_MAX_EDGE = 480
 _VIDEO_FRAMES_TIMEOUT_SECONDS = 60
+# 显式取帧（frame_times / frame_step）单次上限：每次抽帧一次 ffmpeg 调用，
+# 16 帧串行约 16 秒，在工具预算内；拼图 3 列自适应行。
+_VIDEO_FRAMES_MAX_COUNT = 16
 
 
 def _extract_video_frame_png(ffmpeg: str, source_path: Path, at_seconds: float, out_path: Path) -> None:
@@ -1472,15 +1476,48 @@ def _build_video_frames_sheet(
     end_time: float | None,
     quality: int | None,
     api_type: str | None,
+    frame_times: list[float] | None = None,
+    frame_step: float | None = None,
 ) -> dict[str, Any]:
     """视频转关键帧拼图：均匀抽帧 → 网格拼图 → 以普通图片部件返回。
 
     语义（与区间读取管线对齐）：默认读 [0, min(时长, VIDEO_MAX_READ_SECONDS)]；
     start/end 指定区间（end 缺省同默认）；start==end 仅探测元数据（委托区间
     构建器，与 read_media 工具约定一致）；超限截断并标记 truncated。
+    显式取帧（frame_times 时刻表 / frame_step 等差步长，与 start/end 语义不同）：
+    - 两者互斥；传任其一即进入显式帧模式（不再切视频片段）；
+    - frame_times 为绝对时刻（秒），忽略 start/end；frame_step 在 [start, end)
+      内按 s, s+step, ... 展开（end 缺省同默认上确界，不做跨度截断——
+      稀疏长视频浏览是合法场景，约束的是帧数不是跨度）；
+    - 单次最多 _VIDEO_FRAMES_MAX_COUNT 帧，越界时刻直接报错（精确意图不
+      静默丢帧）；抽取中途失败的单帧跳过并在元信息中注记。
     失败一律返回 {"error": 精确到视频的原因}，绝不静默回退。
     """
     import tempfile
+
+    if frame_times is not None and frame_step is not None:
+        return {"error": "frame_times 与 frame_step 互斥：请只指定其中一个"}
+    explicit = frame_times is not None or frame_step is not None
+    wanted_times: list[float] | None = None
+    if frame_times is not None:
+        if not isinstance(frame_times, list) or not frame_times:
+            return {"error": "frame_times 参数无效：需要非空秒数数组，如 [1, 2, 3]"}
+        cleaned: list[float] = []
+        for item in frame_times:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                return {"error": f"frame_times 参数无效: {item!r}（每项应为秒数）"}
+            value = float(item)
+            if value != value or value in (float("inf"), float("-inf")):
+                return {"error": f"frame_times 参数无效: {item!r}（应为有限秒数）"}
+            if value < 0:
+                return {"error": f"frame_times 不能为负数: {value}"}
+            cleaned.append(value)
+        wanted_times = sorted(set(cleaned))
+        if len(wanted_times) > _VIDEO_FRAMES_MAX_COUNT:
+            return {"error": (
+                f"frame_times 共 {len(wanted_times)} 个时刻，超过单次上限 "
+                f"{_VIDEO_FRAMES_MAX_COUNT}；请分批读取"
+            )}
 
     try:
         size = source_path.stat().st_size
@@ -1501,9 +1538,15 @@ def _build_video_frames_sheet(
         return {"error": f"视频元信息探测失败（需可用的 ffmpeg）: {source_path.name}"}
     duration = probed.get("duration")
     cap = video_max_read_seconds()
+    if frame_step is not None:
+        if isinstance(frame_step, bool) or not isinstance(frame_step, (int, float)):
+            return {"error": f"frame_step 参数无效: {frame_step!r}（应为正秒数）"}
+        step = float(frame_step)
+        if not step == step or step in (float("inf"), float("-inf")) or step <= 0:
+            return {"error": f"frame_step 参数无效: {frame_step!r}（应为正秒数）"}
     s = max(0.0, float(start_time)) if start_time is not None else 0.0
     e = float(end_time) if end_time is not None else None
-    if start_time is not None and end_time is not None and abs(e - s) < 1e-9:
+    if not explicit and start_time is not None and end_time is not None and abs(e - s) < 1e-9:
         return _build_video_range_part(source_path, cache_dir, start_time, end_time, False)
     if duration is not None and s >= duration:
         return {"error": f"start_time({start_time}) 超出视频时长（{duration:.2f}s）"}
@@ -1512,23 +1555,50 @@ def _build_video_frames_sheet(
         if duration is not None:
             e = min(e, duration)
     truncated = False
-    if e - s > cap + 1e-6:
+    if not explicit and e - s > cap + 1e-6:
         e = s + cap
         truncated = True
     if duration is not None and e > duration:
         e = duration
     if e <= s:
         return {"error": f"视频读取区间为空（{s:.3f}s ~ {e:.3f}s）：请调整区间"}
-    if duration is not None and e < duration - 1e-6 and end_time is None:
+    if not explicit and duration is not None and e < duration - 1e-6 and end_time is None:
         truncated = True
-    count = _VIDEO_FRAMES_SHEET_COUNT
-    times = [s + (e - s) * (i + 0.5) / count for i in range(count)]
+    if frame_times is not None:
+        assert wanted_times is not None
+        if duration is not None:
+            over = [t for t in wanted_times if t >= duration]
+            if over:
+                return {"error": (
+                    f"frame_times 中 {', '.join(f'{t:g}s' for t in over)} 超出视频时长"
+                    f"（{duration:.2f}s）；时刻须在 [0, 时长) 内"
+                )}
+        times = list(wanted_times)
+    elif frame_step is not None:
+        times = []
+        at = s
+        while at < e - 1e-9:
+            times.append(round(at, 3))
+            at += step
+        if len(times) > _VIDEO_FRAMES_MAX_COUNT:
+            return {"error": (
+                f"区间 {s:.1f}s~{e:.1f}s 按步长 {step:g}s 需取 {len(times)} 帧，超过单次上限 "
+                f"{_VIDEO_FRAMES_MAX_COUNT}；请调大步长或缩小区间"
+            )}
+    else:
+        count = _VIDEO_FRAMES_SHEET_COUNT
+        times = [s + (e - s) * (i + 0.5) / count for i in range(count)]
     sheet_name = f"{source_path.name}.frames_{s:.3f}_{e:.3f}.jpg"
+    if explicit:
+        digest = hashlib.sha1(",".join(f"{t:.3f}" for t in times).encode("ascii")).hexdigest()[:8]
+        sheet_name = f"{source_path.name}.frames_{s:.3f}_{e:.3f}_t{digest}.jpg"
     sheet_path = Path(cache_dir) / sheet_name
     api_label = _API_TYPE_CN_LABELS.get(api_type or "", "当前接口")
     try:
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
         fp_file = sheet_path.with_name(sheet_path.name + ".fp")
+        times_file = sheet_path.with_name(sheet_path.name + ".times.json")
+        extracted: list[float] | None = None
         if not (
             sheet_path.is_file() and sheet_path.stat().st_size > 0
             and fp_file.is_file() and fp_file.read_text(encoding="ascii", errors="ignore") == fingerprint
@@ -1547,6 +1617,17 @@ def _build_video_frames_sheet(
                 quality_value = MODEL_MEDIA_DEFAULT_QUALITY if quality is None else quality
                 _compose_frames_sheet(frames, sheet_path, quality_value)
             fp_file.write_text(fingerprint, encoding="ascii")
+            extracted = [round(at, 3) for _, at in frames]
+            try:
+                times_file.write_text(json.dumps(extracted), encoding="ascii")
+            except OSError:
+                pass
+        if extracted is None and explicit:
+            try:
+                raw = json.loads(times_file.read_text(encoding="ascii"))
+                extracted = [float(t) for t in raw] if isinstance(raw, list) else None
+            except (OSError, ValueError):
+                extracted = None
         data = sheet_path.read_bytes()
     except OSError as exc:
         return {"error": f"视频关键帧拼图缓存失败: {exc}"}
@@ -1557,10 +1638,21 @@ def _build_video_frames_sheet(
         )}
     sheet_b64 = base64.b64encode(data).decode("ascii")
     duration_note = f"，视频总长约{duration:.1f}s，可指定区间续读" if truncated and duration is not None else ""
-    caption = (
-        f"[视频关键帧：{source_path.name}，{len(times)}帧（{s:.1f}s~{e:.1f}s）{duration_note}。"
-        f"当前接口（{api_label}）不支持原生视频，已转为图片拼图发送；无音频内容。]"
-    )
+    actual_times = extracted if extracted is not None else [round(t, 3) for t in times]
+    if explicit:
+        times_text = "、".join(f"{t:g}s" for t in actual_times)
+        skipped_note = ""
+        if len(actual_times) < len(times):
+            skipped_note = f"（{len(times) - len(actual_times)} 帧抽取失败已跳过）"
+        caption = (
+            f"[视频关键帧：{source_path.name}，{len(actual_times)}帧（指定时刻 {times_text}）{skipped_note}。"
+            f"已按指定时刻抽帧拼图发送；无音频内容。]"
+        )
+    else:
+        caption = (
+            f"[视频关键帧：{source_path.name}，{len(times)}帧（{s:.1f}s~{e:.1f}s）{duration_note}。"
+            f"当前接口（{api_label}）不支持原生视频，已转为图片拼图发送；无音频内容。]"
+        )
     return {
         "part": {"type": "image_url", "image_url": {"url": _media_data_url("image/jpeg", sheet_b64)}},
         "kind": "image",
@@ -1575,7 +1667,8 @@ def _build_video_frames_sheet(
             "converted_format": "jpg",
             "converted_kind": "image",
             "from_video": True,
-            "frames": len(times),
+            "frames": len(actual_times) if explicit else len(times),
+            **({"frame_times": actual_times, "frame_mode": "explicit"} if explicit else {}),
         },
         "video": {
             "duration": duration,
@@ -1584,6 +1677,7 @@ def _build_video_frames_sheet(
             "height": probed.get("height"),
             "estimated_duration": bool(probed.get("estimated_duration")),
             "read": {"start": s, "end": e, "seconds": round(e - s, 3), "truncated": truncated},
+            **({"frame_times": actual_times} if explicit else {}),
         },
         "caption": caption,
     }
@@ -2132,6 +2226,8 @@ def _media_model_part_from_path(
     start_time: float | None = None,
     end_time: float | None = None,
     api_type: str | None = None,
+    frame_times: list[float] | None = None,
+    frame_step: float | None = None,
 ) -> dict[str, Any] | None:
     """按文件路径构建 read_media 模型部件（会话引用与 load_any 共用的加载内核）。
 
@@ -2157,6 +2253,21 @@ def _media_model_part_from_path(
         proto_kind = media_kind(path.name)
         if proto_kind is None:
             return {"error": _non_media_error(path.name)}
+        if frame_times is not None or frame_step is not None:
+            # 显式取帧：动图 gif 同样可抽帧（ffmpeg 直接读 gif，无需转码）
+            is_gif = Path(path.name).suffix.lower() == ".gif"
+            if proto_kind == "video" or (proto_kind == "image" and is_gif and bool(gif_is_animated(path))):
+                return _build_video_frames_sheet(
+                    path,
+                    transcode_cache_dir if transcode_cache_dir is not None else _transcode_cache_dir("media_model_part"),
+                    start_time,
+                    end_time,
+                    quality,
+                    api_type,
+                    frame_times,
+                    frame_step,
+                )
+            return {"error": "frame_times/frame_step 仅支持视频（与动图 gif），不支持图片/音频"}
         if proto_kind == "video":
             # 有视觉模型的视频回退：抽关键帧拼图以普通图片发送（调用方保证
             # vision：附件解析层无视觉走占位，read_media 工具无视觉直接拒绝）。
@@ -2214,6 +2325,14 @@ def _media_model_part_from_path(
     # 失败语义：视频/显式区间 → 错误占位；动图 gif 未指定区间 → 回退静图管线
     is_video_kind = kind == "video"
     is_animated_gif = kind == "image" and suffix_lower == ".gif" and bool(animated_probe)
+    if frame_times is not None or frame_step is not None:
+        # 显式取帧：强制走帧模式（即使接口支持原生视频也不切片），非视频拒绝
+        if not (is_video_kind or is_animated_gif):
+            return {"error": "frame_times/frame_step 仅支持视频（与动图 gif），不支持图片/音频"}
+        return _build_video_frames_sheet(
+            path, transcode_dir, start_time, end_time, quality, api_type,
+            frame_times, frame_step,
+        )
     if is_video_kind or is_animated_gif:
         range_built = _build_video_range_part(
             path, transcode_dir, start_time, end_time, is_animated_gif
@@ -2354,6 +2473,8 @@ def load_session_media_model_part(
     start_time: float | None = None,
     end_time: float | None = None,
     api_type: str | None = None,
+    frame_times: list[float] | None = None,
+    frame_step: float | None = None,
 ) -> dict[str, Any] | None:
     """为 read_media 内置工具加载一个会话媒体文件，返回可直接放入消息 content 的部件。
 
@@ -2373,6 +2494,8 @@ def load_session_media_model_part(
         transcode_cache_dir=_transcode_cache_dir(session_id),
         start_time=start_time,
         end_time=end_time,
+        frame_times=frame_times,
+        frame_step=frame_step,
     )
 
 

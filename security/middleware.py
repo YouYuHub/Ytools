@@ -25,7 +25,7 @@ CREATE_SESSION = {"/chat_with_tool", "/file/upload_session_files", "/file/upload
 # 建档瞬间读宽限：新会话首次发送时前端先发读请求（读按设计不预注册），
 # 未登记 ID 在这些只读端点上直通返回空数据，不报 404 噪音；
 # 写请求与他人/已删除会话仍严格 404（见 authorization.session）。
-UNREGISTERED_READ_OK = frozenset({"/file_diff/list", "/chat_context/token_stats"})
+UNREGISTERED_READ_OK = frozenset({"/file_diff/list", "/file_diff/rounds_touched", "/file_diff/round_diff", "/chat_context/token_stats"})
 EXECUTION = {"/inject_message", "/task_templates/start", "/chat_history/upload_chat_file",
              "/chat_history/import_package", "/chat_context/responses_rebuild"}
 KNOWN_AUTH = {

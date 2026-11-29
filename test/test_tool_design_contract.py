@@ -188,6 +188,14 @@ def test_question_total_and_boolean_are_validated():
     assert "最多 5" in rejected[0]["result"]["error"]
 
 
+def test_ask_user_definition_bans_placeholder_options():
+    from factory.agent_runtime.builtin_tool_catalog import ASK_USER_TOOL_DEFINITION
+    description = ASK_USER_TOOL_DEFINITION["function"]["description"]
+    assert "实质性候选" in description
+    assert "补充说明" in description and "自由回答" in description
+    assert "自定义输入框" in description
+
+
 def test_unknown_parameters_return_short_errors():
     error = argument_error("run_command", {"command": "echo ok", "timeuot_seconds": 1})
     assert "timeuot_seconds" in error

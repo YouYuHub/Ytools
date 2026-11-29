@@ -1119,6 +1119,15 @@ const api_url = (typeof location !== "undefined" && /^https?:$/.test(location.pr
       + "&key=" + encodeURIComponent(key) + "&v=" + encodeURIComponent(v));
   }
 
+  function fileRoundsTouched(sessionId: any) {
+    return request("/file_diff/rounds_touched?session_id=" + encodeURIComponent(sessionId || "default"));
+  }
+
+  function fileRoundDiff(sessionId: any, round: any) {
+    return request("/file_diff/round_diff?session_id=" + encodeURIComponent(sessionId || "default")
+      + "&round=" + encodeURIComponent(round));
+  }
+
   function fileFullView(sessionId: any, key: any) {
     return request("/file_diff/full_view?session_id=" + encodeURIComponent(sessionId || "default")
       + "&key=" + encodeURIComponent(key));
@@ -1326,6 +1335,8 @@ const api_url = (typeof location !== "undefined" && /^https?:$/.test(location.pr
     fileTotalDiff,
     fileFullView,
     fileChangeDiff,
+    fileRoundsTouched,
+    fileRoundDiff,
     fileHunkUndo,
     fileHunkKeep,
     fileSyncFromDisk,

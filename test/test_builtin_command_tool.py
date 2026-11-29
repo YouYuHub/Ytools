@@ -255,10 +255,19 @@ class BuiltinCommandToolTests(unittest.TestCase):
         cmd3, notes3 = bt._rewrite_inline_code_to_script(plain, "powershell")
         self.assertEqual(cmd3, plain)
         self.assertEqual(notes3, [])
-        # 无法定位的多行意图：拒绝执行
+        # powershell 多行 + 无引号 `;` 尾部：可安全定界，改写（尾部原样保留）。
+        # 旧行为曾拒绝执行；实测 `python -c "...多行..." ; python x.py` 是模型
+        # 高频写法（打补丁后运行），闭引号无歧义，不应再拒绝。
+        chained, notes4 = bt._rewrite_inline_code_to_script(
+            'python -c "print(1)\nprint(2)" ; echo done', "powershell")
+        self.assertNotEqual(chained, 'python -c "print(1)\nprint(2)" ; echo done')
+        self.assertNotIn("-c", chained.split(";")[0])
+        self.assertTrue(chained.rstrip().endswith("; echo done"))
+        self.assertTrue(notes4)
+        # 尾部含引号仍无法定界：拒绝执行
         with self.assertRaisesRegex(ValueError, "命令未执行"):
             bt._rewrite_inline_code_to_script(
-                'python -c "print(1)\nprint(2)" ; echo done', "powershell")
+                'python -c "print(1)\nprint(2)" ; echo "done"', "powershell")
 
     def test_nested_quote_greedy_rewrite(self):
         # 引号嵌套（内外层同种引号）：贪心取到最后一个引号改写
@@ -609,6 +618,42 @@ class PowerShellQuoteGuardTests(unittest.TestCase):
         })
         self.assertEqual(result["exit_code"], 0)
         self.assertIn("原生程序 `cmd`", result["message"])
+
+
+class PowerShellBomEncodingWarningTests(unittest.TestCase):
+    """BOM 编码告警：静态 UTF8 带 BOM，污染原生管道首行（实测坑）。"""
+
+    def test_static_utf8_variants_warn(self):
+        warned = bt._ps_bom_encoding_warning(
+            "$OutputEncoding = [System.Text.Encoding]::UTF8")
+        self.assertEqual(len(warned), 1)
+        self.assertIn("BOM", warned[0])
+        self.assertIn("UTF8Encoding($false)", warned[0])
+        self.assertEqual(len(bt._ps_bom_encoding_warning(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8")), 1)
+        self.assertEqual(len(bt._ps_bom_encoding_warning(
+            "$x = [System.Text.Encoding]::get_UTF8()")), 1)
+        self.assertEqual(len(bt._ps_bom_encoding_warning(
+            "[system.text.encoding]::utf8")), 1)
+
+    def test_clean_and_nobom_commands_silent(self):
+        self.assertEqual(bt._ps_bom_encoding_warning("python demo_run.py"), [])
+        self.assertEqual(bt._ps_bom_encoding_warning(
+            "New-Object System.Text.UTF8Encoding($false)"), [])
+
+    @unittest.skipUnless(IS_WINDOWS, "PowerShell 执行用例仅 Windows 验证")
+    def test_bom_warning_end_to_end(self):
+        result = bt.execute_run_command({
+            "command": "$OutputEncoding = [System.Text.Encoding]::UTF8\n\"hi\"",
+            "shell": "powershell", "timeout_seconds": 30, "_structured_output": True,
+        })
+        self.assertEqual(result["exit_code"], 0)
+        self.assertIn("BOM", result["message"])
+        clean = bt.execute_run_command({
+            "command": "\"hi2\"", "shell": "powershell",
+            "timeout_seconds": 30, "_structured_output": True,
+        })
+        self.assertNotIn("BOM", clean["message"])
 
 
 if __name__ == "__main__":
