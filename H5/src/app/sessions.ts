@@ -19,7 +19,20 @@
   let lastSortedRows: any = []; // 最近一次排序后的会话行
   const archivedSessionIds = new Set();
   let archiveVersion = 0;
-  let sessionListLoadSeq = 0, sessionRenderVersion = 0, sessionRenderTimer: any = null;
+  let sessionListLoadSeq = 0, sessionRenderVersion = 0;
+
+  // ---------- 扁平列表虚拟滚动 ----------
+  // DOM 常驻窗口行（可见区 + 上下 overscan），N 万行也不建 N 个节点；
+  // 溢出检测只扫窗口节点——原“每批全量扫”是 O(N²) 的主凶，多选分组视图
+  // （变高组块）保持全量渲染（见 renderBulkGroupedView 注释）。
+  const FLAT_OVERSCAN = 15;         // 窗口上下各多渲染的行数
+  const FLAT_STRIDE_FALLBACK = 40;  // 行步长兜底（38px 行 + 2px gap，实测自校准）
+  const FLAT_ROWH_FALLBACK = 38;
+  let flatRowsCache: any = null;    // 当前可见行缓存（时间过滤后；标题回填走同引用，无需失效）
+  let flatStrideCache = 0;          // 实测行步长（含 gap；>0 有效）
+  let flatRowHCache = 0;            // 实测行高（>0 有效）
+  let flatWinStart = -1, flatWinEnd = -1, flatWinTotal = -1; // 已渲染窗口 [start, end)
+  let flatScrollRaf = 0;            // 滚动 rAF 节流句柄
 
   // ---------- 最近列表时间段筛选（纯前端过滤，后端仍返回全部） ----------
   const SESSION_TIME_FILTER_KEY = "ytools-session-time-filter";
@@ -46,6 +59,12 @@
     Object.keys(state.sessionRecency).forEach(function(id: any) { recencyMap[id] = state.sessionRecency[id].ts; });
     return SessionListUtils.filterRowsByTime(lastSortedRows, sessionTimeRange(), recencyMap);
   }
+  /** 当前可见行（缓存）：数据增删/过滤变化后由 invalidateFlatRows 失效。 */
+  function flatRows(): any {
+    if (!flatRowsCache) flatRowsCache = visibleSessionRows();
+    return flatRowsCache;
+  }
+  function invalidateFlatRows(): void { flatRowsCache = null; }
   function msToDateInput(ms: any) {
     const d = new Date(ms);
     if (!Number.isFinite(ms) || isNaN(d.getTime())) return "";
@@ -74,8 +93,24 @@
   }
   function clearSessionItems() {
     sessionRenderVersion++;
-    if (sessionRenderTimer != null) { clearTimeout(sessionRenderTimer); sessionRenderTimer = null; }
-    sessionList.querySelectorAll(".session-item, .empty-tip, .bulk-group").forEach(function(n: any) { n.remove(); });
+    if (flatScrollRaf) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(flatScrollRaf);
+      flatScrollRaf = 0;
+    }
+    commitOpenRename(); // 重建前先提交重命名编辑态（与点击别处 blur 存盘一致）
+    flatWinStart = flatWinEnd = flatWinTotal = -1;
+    sessionList.querySelectorAll(".session-item, .empty-tip, .bulk-group, .session-virtual-spacer").forEach(function(n: any) { n.remove(); });
+  }
+
+  /**
+   * 提交行内重命名编辑态：窗口重建会回收行节点，直接重建将丢失编辑框
+   * （旧全量重建同样有此 hazard）。合成 blur 事件走 rename 既有保存链路
+   * （finish 有 finished 守卫 + 异步 API 边界，无同步重入风险）。
+   */
+  function commitOpenRename(): void {
+    const input = sessionList.querySelector(".session-edit input");
+    if (!input || !input.isConnected) return;
+    input.dispatchEvent(new Event("blur"));
   }
 
   async function fetchSessionSummaries(sessionId?: any) {
@@ -402,6 +437,19 @@
 
   bindTitleMarquee(sessionList);
 
+  // 扁平列表滚动 → rAF 节流重建窗口（同窗口短路，见 renderFlatWindow）；
+  // 滚动即关菜单：菜单按点击坐标定位，锚点行随滚动漂移后必然错位。
+  sessionList.addEventListener("scroll", function () {
+    if (bulkMode) return;
+    closeSessionMenus();
+    if (flatScrollRaf) return;
+    if (typeof requestAnimationFrame !== "function") { renderFlatWindow(false); return; }
+    flatScrollRaf = requestAnimationFrame(function () {
+      flatScrollRaf = 0;
+      renderFlatWindow(false);
+    });
+  });
+
   function buildSessionItem(id: any, title: any) {
     const item = el("div", "session-item" + (id === state.sessionId ? " active" : ""));
     item.dataset.session = id;    // 多选模式的选中气泡：bulk-mode 下显示，点击切换选中（自身是死区元素，必须绑事件）
@@ -461,7 +509,7 @@
   const bulkSelected = new Set();
   const bulkExpanded = new Set();   // 多选分组视图中「已展开」的组 key（默认全部折叠）
 
-  /** 渲染会话行：普通模式扁平列表；多选模式按分组展开（未分组殿后）。 */
+  /** 渲染会话行：普通模式扁平列表（虚拟滚动）；多选模式按分组展开（未分组殿后）。 */
   function renderSessionItems() {
     clearSessionItems();
     if (!lastSortedRows.length) {
@@ -478,28 +526,96 @@
     if (bulkMode) {
       renderBulkGroupedView(visibleRows);
     } else {
-      const rows = visibleRows.slice(), version = sessionRenderVersion;
-      let offset = 0;
-      function appendBatch() {
-        sessionRenderTimer = null;
-        if (version !== sessionRenderVersion || bulkMode) return;
-        const end = Math.min(rows.length, offset + 50);
-        for (; offset < end; offset++) {
-          const item = rows[offset];
-          // A fresh send/rename may already have inserted this row at the top.
-          if (!sessionList.querySelector('[data-session="' + item.id + '"]')) {
-            sessionList.appendChild(buildSessionItem(item.id, knownSessionTitle(item.id) || item.title));
-          }
-        }
-        refreshSessionFades();
-        if (offset < rows.length) sessionRenderTimer = setTimeout(appendBatch, 0);
-      }
-      appendBatch();
+      invalidateFlatRows();
+      sessionList.scrollTop = 0;
+      renderFlatWindow(true);
     }
     syncBulkSelectionUi();
   }
 
-  /** 多选分组视图：组块（组头 + 成员行）；数据来自分组模块，未接线时退化为单一「未分组」桶。 */
+  /**
+   * 扁平列表窗口渲染：只建 [start, end) 行 DOM，上下占位条撑起总高度。
+   * - 行高按实测步长自校准（缩放/主题变更后自动收敛），overscan 吸收步长误差；
+   * - 占位条高度扣掉一个 flex gap，与全量渲染总高度精确一致（滚动条不跳）；
+   * - 同窗口重复调用直接返回（滚动 rAF 高频触发时的主要短路路径）。
+   */
+  function renderFlatWindow(force?: any): void {
+    if (bulkMode) return;
+    commitOpenRename();
+    const rows = flatRows();
+    const total = rows.length;
+    if (!total) {
+      clearSessionItems();
+      sessionList.appendChild(el("div", "empty-tip", isTimeFilterActive() ? "该时间段内无会话" : "暂无历史会话"));
+      syncBulkSelectionUi();
+      return;
+    }
+    const stride = flatStrideCache > 0 ? flatStrideCache : FLAT_STRIDE_FALLBACK;
+    const viewportH = sessionList.clientHeight || 600;
+    // 数据缩水后钳制滚动量（+16px 容差覆盖列表上下 padding，超出的赋值会被浏览器自动钳制）
+    const maxTop = Math.max(0, total * stride - viewportH + 16);
+    if (sessionList.scrollTop > maxTop) sessionList.scrollTop = maxTop;
+    const start = Math.max(0, Math.floor(sessionList.scrollTop / stride) - FLAT_OVERSCAN);
+    const end = Math.min(total, Math.ceil((sessionList.scrollTop + viewportH) / stride) + FLAT_OVERSCAN);
+    if (!force && start === flatWinStart && end === flatWinEnd && total === flatWinTotal) return;
+    closeSessionMenus(); // 窗口重建会回收行节点：菜单锚点失效，提前关闭
+    sessionList.querySelectorAll(".session-item, .empty-tip, .session-virtual-spacer").forEach(function(n: any) { n.remove(); });
+    const rowH = flatRowHCache > 0 ? flatRowHCache : FLAT_ROWH_FALLBACK;
+    const gap = Math.max(0, stride - rowH);
+    if (start > 0) {
+      const top = el("div", "session-virtual-spacer");
+      top.style.height = Math.max(0, start * stride - gap) + "px";
+      sessionList.appendChild(top);
+    }
+    for (let i = start; i < end; i++) {
+      sessionList.appendChild(buildSessionItem(rows[i].id, knownSessionTitle(rows[i].id) || rows[i].title));
+    }
+    if (end < total) {
+      const bottom = el("div", "session-virtual-spacer");
+      bottom.style.height = Math.max(0, (total - end) * stride - gap) + "px";
+      sessionList.appendChild(bottom);
+    }
+    flatWinStart = start; flatWinEnd = end; flatWinTotal = total;
+    measureFlatStride();
+    refreshSessionFades(); // 仅窗口节点（约 50~60 个）：O(窗口) 而非 O(N)
+  }
+
+  /** 实测行步长/行高（offsetTop 差天然含 flex gap；jsdom 等不可测环境保持兜底）。 */
+  function measureFlatStride(): void {
+    const items = sessionList.querySelectorAll(".session-item");
+    if (!items.length) return;
+    const h = items[0].offsetHeight;
+    if (h > 0) flatRowHCache = h;
+    if (items.length > 1) {
+      const stride = items[1].offsetTop - items[0].offsetTop;
+      if (stride > 0) flatStrideCache = stride;
+    } else if (h > 0 && !flatStrideCache) {
+      flatStrideCache = h + 2; // 仅一行时按 CSS gap 2px 估算
+    }
+  }
+
+  /**
+   * 标题回填（标题模型/后端 meta）：更新数据源 + 窗口内行（窗口外行滚入时按数据建行）。
+   * 返回行是否存在于数据中（false = 极端时序，调用方按需重载列表）。
+   */
+  function updateSessionListTitle(sessionId: any, title: any): boolean {
+    const text = (title == null ? "" : String(title)).trim();
+    if (!text) return false;
+    // 可信标题表同步：建行时 knownSessionTitle 优先于 row.title，不同步则滚入后仍显示旧标题
+    rememberSessionTitle(sessionId, text);
+    let found = false;
+    for (let i = 0; i < lastSortedRows.length; i++) {
+      if (lastSortedRows[i].id === sessionId) { lastSortedRows[i].title = text; found = true; break; }
+    }
+    if (!found) return false;
+    const node = sessionList.querySelector('[data-session="' + sessionId + '"] .session-name');
+    if (node && setSessionNameText(node, text)) refreshSessionFades();
+    return true;
+  }
+
+  /** 多选分组视图：组块（组头 + 成员行）；数据来自分组模块，未接线时退化为单一「未分组」桶。
+   * 保持全量渲染：组块变高（组头 + 可折叠成员），窗口化需跨组行号映射；
+   * 多选是显式进入的管理态（非常驻浏览），维持现状不做虚拟化。 */
   function renderBulkGroupedView(visibleRows?: any) {
     const rows = Array.isArray(visibleRows) ? visibleRows : lastSortedRows;
     let buckets: any = null;
@@ -1022,36 +1138,23 @@
     if (archivedSessionIds.has(sessionId)) return null;
     state.sessionRecency[sessionId] = { title: title, ts: Date.now() };
 
-    // 多选模式：列表为分组视图（由 renderSessionItems 整体重建），跳过单行
-    // DOM 操作；仅同步数据源与分组区，退出多选时按最新数据重建
+    // 数据置顶（扁平/多选统一）：窗口按 lastSortedRows 渲染，必须先同步数据；
+    // 后续 loadSessions 按 recency 重建时顺序一致（本会话排最前）。
+    lastSortedRows = [{ id: sessionId, title: title, updated: "", created: "" }]
+      .concat(lastSortedRows.filter(function(row: any) { return row.id !== sessionId; }));
     if (bulkMode) {
-      lastSortedRows = [{ id: sessionId, title: title, updated: "", created: "" }]
-        .concat(lastSortedRows.filter(function(row: any) { return row.id !== sessionId; }));
+      // 多选模式：列表为分组视图，退出多选时按最新数据重建；
+      // 此处仅同步数据源与分组区
       if (App.sessionGroups) App.sessionGroups.upsertRow(sessionId, title);
       return null;
     }
-
-    const tip = sessionList.querySelector(".empty-tip");
-    if (tip) tip.remove();
-    let item = sessionList.querySelector('[data-session="' + sessionId + '"]');
-    if (!item) {
-      const label = sessionList.querySelector(".session-label");
-      item = buildSessionItem(sessionId, title);
-      sessionList.insertBefore(item, label ? label.nextSibling : sessionList.firstChild);
-    } else {
-      // 已有行：确保显示最终标题（沿用可信标题时通常同值，setSessionNameText
-      // 会自行短路；占位标题与 DOM 不一致时同步修正）
-      setSessionNameText(item.querySelector(".session-name"), title);
-    }
-    // 置顶（本会话刚发生交互，应排在列表最前）
-    const label = sessionList.querySelector(".session-label");
-    const topRef = label ? label.nextSibling : sessionList.firstChild;
-    if (item !== topRef && topRef) sessionList.insertBefore(item, topRef);
+    invalidateFlatRows();
+    sessionList.scrollTop = 0;
+    renderFlatWindow(true);
     // 分组区同步（标题变化 / 新会话行入库；仅当该会话在分组内才重渲染）
     if (App.sessionGroups) App.sessionGroups.upsertRow(sessionId, title);
     markActiveSession();
-    refreshSessionFades();
-    return item;
+    return sessionList.querySelector('[data-session="' + sessionId + '"]');
   }
 
   // ---------- 会话切换 ----------
@@ -1560,8 +1663,22 @@
   function forgetSession(id: any) {
     noteSessionArchive(id, false);
     delete state.sessionRecency[id]; currentTitles.delete(id);
-    lastSortedRows = lastSortedRows.filter(function(row: any) { return row.id !== id; });
-    sessionList.querySelectorAll('.session-item').forEach(function(node: any) { if (node.dataset.session === id) node.remove(); });
+    if (bulkMode) {
+      lastSortedRows = lastSortedRows.filter(function(row: any) { return row.id !== id; });
+      sessionList.querySelectorAll('.session-item').forEach(function(node: any) { if (node.dataset.session === id) node.remove(); });
+    } else {
+      // 扁平虚拟列表：删数据后重建窗口；被删行在视口上方时回补滚动量，保持视口内容不动
+      const before = flatRows();
+      let removedIdx = -1;
+      for (let i = 0; i < before.length; i++) { if (before[i].id === id) { removedIdx = i; break; } }
+      lastSortedRows = lastSortedRows.filter(function(row: any) { return row.id !== id; });
+      invalidateFlatRows();
+      if (removedIdx >= 0 && removedIdx < flatWinStart) {
+        const stride = flatStrideCache > 0 ? flatStrideCache : FLAT_STRIDE_FALLBACK;
+        sessionList.scrollTop = Math.max(0, sessionList.scrollTop - stride);
+      }
+      renderFlatWindow(true);
+    }
     if (App.sessionGroups) App.sessionGroups.removeSession(id);
     if (App.archives) App.archives.noteDeleted(id);
   }
@@ -1580,6 +1697,8 @@
   App.markActiveSession = markActiveSession;
   App.refreshSessionFades = refreshSessionFades;
   App.upsertLocalSession = upsertLocalSession;
+  // 标题回填（标题模型/后端 meta）：数据 + 窗口内行，返回行是否存在（chat.js 用）
+  App.updateSessionListTitle = updateSessionListTitle;
   // 当前标题登记（后端 _meta.title / 标题模型生成 / 手动重命名）：发送消息时
   // 优先沿用，避免被"提问前 40 字"临时占位覆盖（chat.js 标题回填处调用）
   App.rememberSessionTitle = rememberSessionTitle;

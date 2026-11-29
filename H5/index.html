@@ -11,7 +11,7 @@
     <!-- 先设置 data-theme，避免首屏闪烁 -->
     <script src="js/theme.js?v=56818aca26c4"></script>
     <script defer src="js/select_menu.js?v=6a5daba7f4f7"></script>
-    <link rel="stylesheet" href="css/main.css?v=b3beb402793b">
+    <link rel="stylesheet" href="css/main.css?v=f81547655815">
     <!-- KaTeX 数学公式渲染：CSS 需在 main.css 之后加载（字体相对路径 fonts/…） -->
     <link rel="stylesheet" href="js/vendor/katex/katex.min.css?v=50d9c78e03da">
 </head>
@@ -125,6 +125,18 @@
                                     d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
                             </svg>
                         </span>
+                        <button type="button" class="session-groups-eye" id="sessionGroupHiddenBtn" title="显示隐藏的分组" aria-label="显示隐藏的分组" aria-pressed="false">
+                            <svg class="icon icon-eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+                                <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                                <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+                                <line x1="1" y1="1" x2="23" y2="23" />
+                            </svg>
+                            <svg class="icon icon-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                                <circle cx="12" cy="12" r="3" />
+                            </svg>
+                        </button>
                         <button type="button" class="session-groups-add" id="sessionGroupAddBtn" title="新建分组">
                             <svg class="icon" viewBox="0 0 24 24">
                                 <path d="M12 5v14M5 12h14" />
@@ -1110,7 +1122,7 @@
 
     <div class="toast-wrap" id="toastWrap"></div>
 
-    <script defer src="js/api.js?v=c43c69a42a0b"></script>
+    <script defer src="js/api.js?v=aa9da5e06e8f"></script>
     <script defer src="js/file_history_sync.js?v=a17f0a7c3cd4"></script>
     <script defer src="js/vendor/prism/prism-core.min.js?v=e2624d4f66cc"></script>
     <script defer src="js/vendor/prism/prism-clike.min.js?v=c76ba4e24093"></script>
@@ -1150,7 +1162,7 @@
     <script defer src="js/widget_reuse.js?v=7c29d826fb50"></script>
     <script defer src="js/table_canvas.js?v=db17ac772554"></script>
     <script defer src="js/session_list_utils.js?v=659277ac1123"></script>
-    <script defer src="js/session_group_utils.js?v=b8e3888a0195"></script>
+    <script defer src="js/session_group_utils.js?v=8be86914aa03"></script>
     <script defer src="js/session_utils.js?v=16b80099e922"></script>
     <script defer src="js/format_utils.js?v=f92030f63ed6"></script>
     <script defer src="js/history_parser.js?v=1b04a2f0985a"></script>
@@ -1167,11 +1179,11 @@
     <script defer src="js/app/core.js?v=8e2e27a60b12"></script>
     <!-- 引用交互（选区操作浮层/草稿入口/气泡卡片）：解构 App.$ 需在 core 之后加载 -->
     <script defer src="js/app/quotes.js?v=3e378d638300"></script>
-    <script defer src="js/app/sessions.js?v=9317e0e83a4c"></script>
+    <script defer src="js/app/sessions.js?v=adf49a1bda4f"></script>
     <script defer src="js/app/account_panel.js?v=352493c098c5"></script>
     <script defer src="js/app/session_archives.js?v=cc01e499fc8b"></script>
     <script defer src="js/app/history_search.js?v=17e2717689eb"></script>
-    <script defer src="js/app/session_groups.js?v=e81c726bf799"></script>
+    <script defer src="js/app/session_groups.js?v=e70877e91d53"></script>
     <script defer src="js/app/stats.js?v=c1aac734ac23"></script>
     <script defer src="js/app/context_panel.js?v=de23f8a4e9c9"></script>
     <script defer src="js/app/workdir.js?v=c70e96591401"></script>
@@ -1182,8 +1194,8 @@
     <script defer src="js/history_scroll_model.js?v=ac6b516e5fa9"></script>
     <script defer src="js/app/process_groups.js?v=856e9b1fcd29"></script>
     <script defer src="js/app/round_fold.js?v=b140a5343ed6"></script>
-    <script defer src="js/app/message_diff.js?v=4713a0f99548"></script>
-    <script defer src="js/app/messages_history.js?v=19b5ea9ee706"></script>
+    <script defer src="js/app/message_diff.js?v=795deda31ccc"></script>
+    <script defer src="js/app/messages_history.js?v=6e01b84858bb"></script>
     <script defer src="js/app/messages_render.js?v=16fe12f95a58"></script>
     <script defer src="js/app/messages_edit.js?v=22a793b6fe8c"></script>
     <script defer src="js/app/messages_tools.js?v=a0b830ea84ec"></script>
@@ -1210,10 +1222,10 @@
     <script defer src="js/task_state.js?v=e1fc1594e65a"></script>
     <script defer src="js/app/session_activity.js?v=9f11724ef86d"></script>
     <script defer src="js/app/task_status.js?v=2051756f3359"></script>
-    <script defer src="js/app/stream_pipeline.js?v=bbde9be295f3"></script>
-    <script defer src="js/app/chat.js?v=58cd51830d55"></script>
-    <script defer src="js/app/filehistory.js?v=44a52b1c5b42"></script>
-    <script defer src="js/app/round_diff.js?v=562907c2074d"></script>
+    <script defer src="js/app/stream_pipeline.js?v=538d34cc1d76"></script>
+    <script defer src="js/app/chat.js?v=e8dd8dc53b74"></script>
+    <script defer src="js/app/filehistory.js?v=d245c6dad187"></script>
+    <script defer src="js/app/round_diff.js?v=9ad72426df99"></script>
     <script defer src="js/app/terminals.js?v=193e10002f6d"></script>
     <script defer src="js/app/task_costs.js?v=99bdecf5a8bb"></script>
     <script defer src="js/app/slash_commands.js?v=091364aa4ce4"></script>

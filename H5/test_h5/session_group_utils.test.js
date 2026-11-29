@@ -32,6 +32,19 @@ test("normalizeGroups: 名称超长截断到 40", function () {
   assert.equal(groups[0].name.length, utils.GROUP_NAME_MAX);
 });
 
+test("normalizeGroups: hidden 透出，缺字段老数据视为可见", function () {
+  const groups = utils.normalizeGroups([
+    { id: "g-1", name: "隐藏组", hidden: true },
+    { id: "g-2", name: "可见组", hidden: false },
+    { id: "g-3", name: "老分组" },
+    { id: "g-4", name: "真值组", hidden: 1 },
+  ]);
+  assert.equal(groups[0].hidden, true);
+  assert.equal(groups[1].hidden, false);
+  assert.equal(groups[2].hidden, false);
+  assert.equal(groups[3].hidden, true);
+});
+
 test("normalizeAssignments: 过滤空值/非字符串并去空白", function () {
   const map = utils.normalizeAssignments({
     "s1": " g-1 ",

@@ -524,6 +524,7 @@ def _read_session_groups_raw() -> list[dict[str, Any]]:
             "name": name[:SESSION_GROUP_NAME_MAX],
             "created_at": str(item.get("created_at") or ""),
             "collapsed": bool(item.get("collapsed")),
+            "hidden": bool(item.get("hidden")),
         })
     return cleaned
 
@@ -594,6 +595,7 @@ def create_session_group(name: str) -> dict[str, Any]:
             "name": clean_name,
             "created_at": now_str(),
             "collapsed": False,
+            "hidden": False,
         }
         groups.append(group)
         _write_session_groups_raw(groups)
@@ -608,8 +610,9 @@ def update_session_group(
     group_id: str,
     name: str | None = None,
     collapsed: bool | None = None,
+    hidden: bool | None = None,
 ) -> dict[str, Any]:
-    """更新分组名 / 折叠状态；分组不存在抛 ValueError。"""
+    """更新分组名 / 折叠状态 / 隐藏状态；分组不存在抛 ValueError。"""
     gid = str(group_id or "").strip()
     from security.authorization import require_group
     require_group(gid)
@@ -624,6 +627,8 @@ def update_session_group(
             target["name"] = _normalize_group_name(name)
         if collapsed is not None:
             target["collapsed"] = bool(collapsed)
+        if hidden is not None:
+            target["hidden"] = bool(hidden)
         _write_session_groups_raw(groups)
         from security.principal import current
         principal = current()

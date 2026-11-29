@@ -1315,21 +1315,15 @@
         if (App.sessionGroups && App.sessionGroups.updateRowTitle) {
             App.sessionGroups.updateRowTitle(sid, title);
         }
-        const node = sessionList.querySelector('[data-session="' + sid + '"] .session-name');
-        if (!node) {
-            // 侧栏还没有该会话条目（极端时序）：重载会话列表建立条目后再替换
-            App.loadSessions().then(function () {
-                App.markActiveSession();
-                const retry = sessionList.querySelector('[data-session="' + sid + '"] .session-name');
-                if (retry && App.setSessionNameText(retry, title)) {
-                    App.refreshSessionFades();
-                }
-            }).catch(function () { });
+        // 「最近」列表同步：数据 + 窗口内行（窗口外行滚入时按数据建行，不触发重载）
+        if (App.updateSessionListTitle && App.updateSessionListTitle(sid, title))
             return;
-        }
-        if (App.setSessionNameText(node, title)) {
-            App.refreshSessionFades();
-        }
+        // 侧栏数据中尚无该会话条目（极端时序）：重载会话列表建立条目后再替换
+        App.loadSessions().then(function () {
+            App.markActiveSession();
+            if (App.updateSessionListTitle)
+                App.updateSessionListTitle(sid, title);
+        }).catch(function () { });
     }
     // ---------- 用户消息编辑重发编排（编辑 UI 在 messages.js） ----------
     /**

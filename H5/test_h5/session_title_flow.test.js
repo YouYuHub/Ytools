@@ -51,6 +51,13 @@ function makeEl(tag, cls, text) {
       child.parentNode = node;
       return child;
     },
+    remove: function () {
+      if (!node.parentNode) return;
+      const sibs = node.parentNode.children;
+      const idx = sibs.indexOf(node);
+      if (idx !== -1) sibs.splice(idx, 1);
+      node.parentNode = null;
+    },
     addEventListener: function () {},
     removeEventListener: function () {},
     setAttribute: function () {},
@@ -82,12 +89,23 @@ function matchSel(node, sel) {
   return String(node.tagName || "").toLowerCase() === sel.toLowerCase();
 }
 
+function findAll(root, sel, out) {
+  const parts = String(sel).split(",").map(function (s) { return s.trim(); });
+  for (let i = 0; i < root.children.length; i++) {
+    const child = root.children[i];
+    if (parts.some(function (p) { return matchSel(child, p); })) out.push(child);
+    findAll(child, sel, out);
+  }
+  return out;
+}
+
 function makeSessionList() {
   const list = makeEl("div", "session-list");
   list.querySelector = function (sel) {
     if (sel === ".empty-tip" || sel === ".session-label") return null;
     return findOne(list, sel);
   };
+  list.querySelectorAll = function (sel) { return findAll(list, sel, []); };
   list.insertBefore = function (node, ref) {
     if (!ref) {
       list.children.push(node);

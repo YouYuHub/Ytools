@@ -8,7 +8,9 @@
  * 展开才请求 round_diff，内容按会话+轮次缓存；展开态跨窗口重建记忆。
  * 事件驱动：会话切换 noteSessionChanged + FileHistorySync 脏标记刷新缓存，
  * 与文件徽标同节流（1500ms），静默期零请求；块位置同步挂在 updateButtons
- * 末尾（用户节点创建/缓存刷新全覆盖）+ 直播恢复/回放裁剪显式 syncBlocks。
+ * 末尾（用户节点创建/缓存刷新全覆盖）+ 直播恢复/回放裁剪/渲染收尾显式 syncBlocks。
+ * 单文件保留/撤销 + 整轮保留/撤销：二次确认后调 keep/rollback（to_version=from_v）
+ * 真实改写文件；已确认文件本地隐藏（localStorage 持久化），整轮完成撤栏。
  */
 window.App = window.App || {};
 (function (App) {
@@ -25,6 +27,62 @@ window.App = window.App || {};
     let loadInflight = {};
     // 展开态记忆（窗口重建恢复，上限 500 条，与压缩块选择同口径）
     const openChoices = new Map();
+    // 已确认（保留/撤销）持久化：localStorage 按会话+轮次记录，避免刷新重建后
+    // 已确认的文件重新冒出来。entry = {changes, filesCount, files:[keys], done:[keys]}。
+    // done 只在触碰快照一致时有效：轮内新增改动则重置重审；undo 自身追加的版本
+    // 由 pendingBump 在下次刷新时精确豁免（响应缺版本号时盲对齐）。
+    const DONE_STORE_KEY = "ytools.rounddiff.done.v1";
+    const DONE_STORE_MAX_ROUNDS = 200;
+    let doneMem = {};
+    function doneStorage() {
+        try {
+            return window.localStorage || null;
+        }
+        catch (_) {
+            return null;
+        }
+    }
+    (function hydrateDoneStore() {
+        try {
+            const st = doneStorage();
+            const raw = st ? st.getItem(DONE_STORE_KEY) : null;
+            const obj = raw ? JSON.parse(raw) : null;
+            if (obj && typeof obj === "object")
+                doneMem = obj;
+        }
+        catch (_) {
+            doneMem = {};
+        }
+    })();
+    function persistDoneStore() {
+        try {
+            const st = doneStorage();
+            if (!st)
+                return;
+            const keys = Object.keys(doneMem);
+            while (keys.length > DONE_STORE_MAX_ROUNDS)
+                delete doneMem[keys.shift()];
+            st.setItem(DONE_STORE_KEY, JSON.stringify(doneMem));
+        }
+        catch (_) { /* 持久化失败不影响本次操作（内存照常隐藏） */ }
+    }
+    function doneStoreKey(round) {
+        return (state.sessionId || "") + ":" + String(round);
+    }
+    function readDoneEntry(round) {
+        const e = doneMem[doneStoreKey(round)];
+        return e && typeof e === "object" ? e : null;
+    }
+    function writeDoneEntry(round, entry) {
+        const k = doneStoreKey(round);
+        delete doneMem[k]; // 刷新插入序（LRU：最近处理的轮次最后被淘汰）
+        doneMem[k] = entry;
+        persistDoneStore();
+    }
+    // 待消费的自有版本增量：undo 成功且落点为本轮时 +1（精确值）；响应缺版本号
+    // 时记 null（下次刷新盲对齐）。applyTouched 里消费：只有“我追加的版本”被
+    // 精确豁免，模型同期写入仍会触发重置重审。
+    const pendingBump = {};
     function api() {
         return window.API;
     }
@@ -53,8 +111,10 @@ window.App = window.App || {};
             const msg = btn.closest ? btn.closest(".msg-user") : null;
             const round = msg && (msg.dataset.round || (msg._editData && msg._editData.round));
             const hit = round != null && touchedByRound[String(round)];
-            btn.classList.toggle("hidden", !hit);
-            if (hit) {
+            // 整轮已确认处理则隐藏入口（块本身同样撤掉，见 updateInlineBlocks）
+            const resolved = !!hit && isRoundResolved(round);
+            btn.classList.toggle("hidden", !hit || !!resolved);
+            if (hit && !resolved) {
                 // 不显示轮号：后端轮号≠导航问序号（自动恢复等内部轮无导航号，引导轮一轮多号），
                 // 显示任一体系都会与另一边对不上；按钮长在本轮气泡上，“本轮”足矣。
                 btn.title = "查看本轮文件改动（" + hit.files + " 个文件）";
@@ -75,6 +135,26 @@ window.App = window.App || {};
         });
         touchedByRound = map;
         cacheSid = sid;
+        // 消费自有版本增量：精确值直接加上（与本次拉到的计数对齐）；null 盲对齐。
+        // 之后仍对不上说明轮内有模型新增改动 → 后续渲染自动重置重审。
+        Object.keys(pendingBump).forEach(function (rk) {
+            const bump = pendingBump[rk];
+            delete pendingBump[rk];
+            const nhit = map[rk];
+            if (!nhit)
+                return;
+            const entry = readDoneEntry(rk);
+            if (!entry)
+                return;
+            if (bump == null) {
+                entry.changes = nhit.changes;
+                entry.filesCount = nhit.files;
+            }
+            else {
+                entry.changes += bump;
+            }
+            writeDoneEntry(rk, entry);
+        });
         updateButtons();
     }
     function refreshTouched(force) {
@@ -108,6 +188,7 @@ window.App = window.App || {};
         cacheSid = null;
         diffCache = {};
         loadInflight = {};
+        Object.keys(pendingBump).forEach(function (rk) { delete pendingBump[rk]; });
         // 旧会话块立即清除（不等 DOM 重建，避免旧头残留）
         try {
             const inner = chatInner();
@@ -153,11 +234,28 @@ window.App = window.App || {};
     function paintHead(block, round) {
         // 标题固定“文件变更”，不带轮号（轮号体系见 updateButtons 注释）；只刷计数与展开态。
         const meta = block.querySelector ? block.querySelector(".round-diff-inline-meta") : null;
-        if (meta)
+        if (meta) {
             meta.textContent = headerMetaText(round);
+            const prog = doneProgress(round);
+            if (prog && prog.done > 0 && prog.done < prog.total) {
+                meta.textContent += " · 已处理 " + prog.done + "/" + prog.total + " 个";
+            }
+        }
         const head = block.querySelector ? block.querySelector(".round-diff-inline-head") : null;
         if (head)
             head.setAttribute("aria-expanded", block.open ? "true" : "false");
+    }
+    function doneProgress(round) {
+        const hit = touchedByRound[String(round)];
+        const entry = readDoneEntry(round);
+        if (!hit || !entry || !Array.isArray(entry.done) || !entry.done.length)
+            return null;
+        if (entry.changes !== hit.changes || entry.filesCount !== hit.files)
+            return null;
+        const total = Array.isArray(entry.files) ? entry.files.length : 0;
+        if (!total)
+            return null;
+        return { done: entry.done.length, total: total };
     }
     function buildBlock(round) {
         const block = el("details", "round-diff-inline");
@@ -177,6 +275,302 @@ window.App = window.App || {};
             block.open = true;
         paintHead(block, round);
         return block;
+    }
+    function fileKeysOf(files) {
+        return (Array.isArray(files) ? files : []).map(function (f) {
+            return f && f.key != null ? String(f.key) : "";
+        });
+    }
+    /** 本轮可见（未确认）文件子集；触碰计数变化说明轮内新增改动，重置重审。 */
+    function resolveVisibleFiles(round, files) {
+        const list = Array.isArray(files) ? files : [];
+        lastRendered[choiceKey(round)] = list;
+        const keys = fileKeysOf(list);
+        const hit = touchedByRound[String(round)];
+        if (!hit)
+            return { visible: list, total: list.length, doneCount: 0 };
+        let entry = readDoneEntry(round);
+        if (!entry || entry.changes !== hit.changes || entry.filesCount !== hit.files) {
+            entry = { changes: hit.changes, filesCount: hit.files, files: keys, done: [] };
+            writeDoneEntry(round, entry);
+            return { visible: list, total: list.length, doneCount: 0 };
+        }
+        entry.files = keys;
+        writeDoneEntry(round, entry);
+        const doneSet = {};
+        (entry.done || []).forEach(function (k) { doneSet[String(k)] = true; });
+        const visible = list.filter(function (_f, i) { return !doneSet[keys[i]]; });
+        return { visible: visible, total: list.length, doneCount: list.length - visible.length };
+    }
+    function markFileDone(round, key, totalKeys) {
+        const r = String(round);
+        const hit = touchedByRound[r];
+        const prev = readDoneEntry(r);
+        const done = prev && Array.isArray(prev.done) ? prev.done.slice() : [];
+        const k = String(key);
+        if (done.indexOf(k) < 0)
+            done.push(k);
+        // 快照记当前触碰计数（操作自身追加的版本由 pendingBump 在下次刷新时精确豁免）
+        writeDoneEntry(r, {
+            changes: hit ? hit.changes : (prev && prev.changes != null ? prev.changes : 0),
+            filesCount: hit ? hit.files : totalKeys.length,
+            files: totalKeys.slice(),
+            done: done,
+        });
+    }
+    /** 整轮是否已全部确认（且触碰快照一致，无新增改动）。 */
+    function isRoundResolved(round) {
+        const r = String(round);
+        const hit = touchedByRound[r];
+        if (!hit)
+            return false;
+        const entry = readDoneEntry(r);
+        if (!entry || !Array.isArray(entry.done))
+            return false;
+        if (entry.changes !== hit.changes || entry.filesCount !== hit.files)
+            return false;
+        const files = Array.isArray(entry.files) ? entry.files : [];
+        if (!files.length)
+            return false;
+        return files.every(function (k) { return entry.done.indexOf(String(k)) >= 0; });
+    }
+    function toast(msg) {
+        if (App.toast) {
+            try {
+                App.toast(msg);
+            }
+            catch (_) { }
+        }
+    }
+    /** 写操作后的联动刷新：徽标/面板数据 + 触碰缓存 + 跨窗口广播。 */
+    function notifyChainChanged() {
+        try {
+            const sync = window.FileHistorySync;
+            if (sync && sync.markDirty)
+                sync.markDirty();
+        }
+        catch (_) { }
+        try {
+            if (App.fileHistory && App.fileHistory.refreshBadge)
+                App.fileHistory.refreshBadge(undefined, true);
+        }
+        catch (_) { }
+        refreshTouched(true);
+    }
+    function askUserConfirm(message, onConfirm) {
+        const ask = App.fileHistory && App.fileHistory.askConfirm;
+        // 确认框缺失时宁可中止也不静默执行破坏性操作
+        if (typeof ask !== "function") {
+            toast("确认组件缺失，操作已中止");
+            return;
+        }
+        ask(message, onConfirm);
+    }
+    function apiErrorText(err) {
+        return (err && (err.detail || err.message)) || "操作失败";
+    }
+    function fileLabel(file) {
+        return (file && (file.display_path || file.path)) || "文件";
+    }
+    /** 单文件执行（保留/撤销）：返回 {ok, skipped?, error?}，成功即记确认。 */
+    function runFileAction(round, act, file, totalKeys) {
+        const client = api();
+        const key = file && file.key;
+        const sid = state.sessionId;
+        if (!client || key == null || !sid)
+            return Promise.resolve({ ok: false, error: "参数缺失，操作已中止" });
+        if (act === "keep") {
+            if (!client.fileKeep)
+                return Promise.resolve({ ok: false, error: "保留接口不可用" });
+            return client.fileKeep(sid, key).then(function () {
+                markFileDone(round, key, totalKeys);
+                return { ok: true };
+            }, function (err) {
+                return { ok: false, error: apiErrorText(err) };
+            });
+        }
+        if (file.from_v == null)
+            return Promise.resolve({ ok: false, skipped: true, error: "无轮次起点版本" });
+        if (!client.fileRollback)
+            return Promise.resolve({ ok: false, error: "回退接口不可用" });
+        return client.fileRollback(sid, key, { to_version: file.from_v }).then(function (resp) {
+            const landed = resp && resp.version ? resp.version.round : null;
+            markFileDone(round, key, totalKeys);
+            // undo 自身追加一个新版本：落点为本轮则精确 +1 豁免；落点未知则盲对齐；
+            // 落点在其它轮不影响本轮快照。模型同期写入仍会触发重置重审。
+            const rk = String(round);
+            if (landed != null && Number(landed) === Number(round)) {
+                // null（盲对齐）优先保留，不被数字覆盖
+                if (pendingBump[rk] !== null)
+                    pendingBump[rk] = (pendingBump[rk] || 0) + 1;
+            }
+            else if (landed == null) {
+                pendingBump[rk] = null;
+            }
+            return { ok: true, diskRemoved: !!(resp && resp.disk_removed) };
+        }, function (err) {
+            return { ok: false, error: apiErrorText(err) };
+        });
+    }
+    function confirmFileAction(round, act, file, btns) {
+        const name = fileLabel(file);
+        const msg = act === "keep"
+            ? "保留后，“" + name + "”的当前版本链将封版锁定（不可再撤回），并以当前内容开启新代基线。此操作不可逆，是否继续？"
+            : file.action === "add"
+                ? "撤销后，“" + name + "”将恢复为未创建状态（本轮新建的文件），磁盘文件将被删除。此操作不可逆，是否继续？"
+                : "撤销后，“" + name + "”将恢复到本轮开始前的版本" +
+                    (file.from_v != null ? "（v" + file.from_v + "）" : "") +
+                    "，磁盘文件同步改写；本轮及之后对该文件的修改都将被覆盖。此操作不可逆，是否继续？";
+        askUserConfirm(msg, function () {
+            setBusy(btns, true);
+            runFileAction(round, act, file, lastTotalKeys(round)).then(function (r) {
+                if (r.ok) {
+                    toast((act === "keep" ? "已保留 " : "已撤销 ") + name + (r.diskRemoved ? "（磁盘文件已删除）" : ""));
+                }
+                else if (!r.skipped) {
+                    toast((act === "keep" ? "保留失败：" : "撤销失败：") + r.error);
+                }
+                afterActionsChanged(round);
+            });
+        });
+    }
+    /** 整轮执行：按顺序逐个文件调用，汇总成功/失败/跳过。 */
+    function runRoundAction(round, act, files) {
+        const list = Array.isArray(files) ? files : [];
+        const totalKeys = fileKeysOf(lastRenderedFiles(round));
+        const ok = [];
+        const failed = [];
+        const skipped = [];
+        let chain = Promise.resolve(null);
+        list.forEach(function (file) {
+            chain = chain.then(function () {
+                return runFileAction(round, act, file, totalKeys);
+            }).then(function (r) {
+                if (r.ok)
+                    ok.push(fileLabel(file));
+                else if (r.skipped)
+                    skipped.push(fileLabel(file));
+                else
+                    failed.push({ name: fileLabel(file), error: r.error });
+            });
+        });
+        return chain.then(function () { return { ok: ok, failed: failed, skipped: skipped }; });
+    }
+    function confirmRoundAction(round, act, files, btns) {
+        const list = Array.isArray(files) ? files : [];
+        if (!list.length) {
+            toast("没有可处理的文件");
+            return;
+        }
+        const n = list.length;
+        const skipped = act === "undo"
+            ? list.filter(function (f) { return f.from_v == null; }).length : 0;
+        const skipNote = skipped > 0 ? "（其中 " + skipped + " 个无起点版本，将跳过）" : "";
+        const msg = act === "keep"
+            ? "保留本轮全部 " + n + " 个文件？每个文件的当前版本链都将封版锁定（不可再撤回），并以当前内容开启新代基线。此操作不可逆，是否继续？"
+            : "撤销本轮全部 " + n + " 个文件的修改？" + skipNote +
+                "每个文件都将恢复到本轮开始前的版本，磁盘文件同步改写；本轮及之后的修改都将被覆盖。此操作不可逆，是否继续？";
+        askUserConfirm(msg, function () {
+            setBusy(btns, true);
+            runRoundAction(round, act, list).then(function (r) {
+                const verb = act === "keep" ? "保留" : "撤销";
+                let text = "本轮" + verb + "完成：成功 " + r.ok.length + " 个";
+                if (r.failed.length)
+                    text += "，失败 " + r.failed.length + " 个（" +
+                        r.failed.map(function (f) { return f.name + "：" + f.error; }).join("；") + "）";
+                if (r.skipped.length)
+                    text += "，跳过 " + r.skipped.length + " 个";
+                toast(text);
+                afterActionsChanged(round);
+            });
+        });
+    }
+    function setBusy(btns, busy) {
+        (Array.isArray(btns) ? btns : []).forEach(function (b) {
+            if (b)
+                b.disabled = !!busy;
+        });
+    }
+    // 最近一次渲染的文件清单（整轮操作的 totalKeys 来源；key=会话:轮次）
+    const lastRendered = {};
+    function lastRenderedFiles(round) {
+        return lastRendered[choiceKey(round)] || [];
+    }
+    function lastTotalKeys(round) {
+        return fileKeysOf(lastRenderedFiles(round));
+    }
+    /** 操作完成后的统一收尾：本地即时隐藏已处理 + 弹窗联动 + 数据刷新。 */
+    function afterActionsChanged(round) {
+        updateButtons(); // 整轮完成时撤栏+藏按钮
+        const block = findBlock(round);
+        if (block && block.open) {
+            const cached = diffCache[choiceKey(round)];
+            if (cached)
+                renderBody(block, round, cached);
+        }
+        if (modalRound != null && String(modalRound) === String(round)) {
+            if (isRoundResolved(round))
+                close();
+            else
+                open(modalRound); // 重拉渲染（undo 可能改变本轮内容）
+        }
+        notifyChainChanged();
+    }
+    /** 操作条 + 文件 diff 联合渲染（内联块与弹窗共用）。 */
+    function renderFilesWithActions(container, round, resolved) {
+        const bar = el("div", "round-diff-round-actions");
+        const label = el("span", "round-diff-round-label", "本轮 " + resolved.total + " 个文件" +
+            (resolved.doneCount > 0 ? "（已处理 " + resolved.doneCount + " 个）" : ""));
+        const keepAll = el("button", "round-diff-btn", "保留整轮");
+        const undoAll = el("button", "round-diff-btn is-danger", "撤销整轮");
+        keepAll.type = "button";
+        undoAll.type = "button";
+        keepAll.title = "接受本轮全部文件的修改并封版";
+        undoAll.title = "把本轮全部文件恢复到本轮开始前的版本";
+        keepAll.addEventListener("click", function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            confirmRoundAction(round, "keep", resolved.visible, [keepAll, undoAll]);
+        });
+        undoAll.addEventListener("click", function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            confirmRoundAction(round, "undo", resolved.visible, [keepAll, undoAll]);
+        });
+        bar.appendChild(label);
+        bar.appendChild(keepAll);
+        bar.appendChild(undoAll);
+        container.appendChild(bar);
+        container.appendChild(App.messageDiff.buildDiffView({ files: resolved.visible }, {
+            fileActions: function (file, _section, head) {
+                const wrap = el("span", "round-diff-file-actions");
+                const keep = el("button", "round-diff-btn", "保留");
+                const undo = el("button", "round-diff-btn is-danger", "撤销");
+                keep.type = "button";
+                undo.type = "button";
+                keep.title = "接受该文件本轮的修改并封版（之后不可再撤回）";
+                if (file.from_v == null) {
+                    undo.disabled = true;
+                    undo.title = "无轮次起点版本，无法撤销";
+                }
+                else {
+                    undo.title = "将该文件恢复到本轮开始前的版本";
+                }
+                keep.addEventListener("click", function (e) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    confirmFileAction(round, "keep", file, [keep, undo]);
+                });
+                undo.addEventListener("click", function (e) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    confirmFileAction(round, "undo", file, [keep, undo]);
+                });
+                wrap.appendChild(keep);
+                wrap.appendChild(undo);
+                head.appendChild(wrap);
+            },
+        }));
     }
     function renderBodyState(block, text) {
         const body = block.querySelector ? block.querySelector(".round-diff-inline-body") : null;
@@ -207,11 +601,17 @@ window.App = window.App || {};
             return;
         body.innerHTML = "";
         block._roundDiffLoadedFor = String(round);
-        if (!cached.files.length) {
+        const files = cached.files || [];
+        if (!files.length) {
             body.appendChild(el("div", "round-diff-state", "本轮无文件改动"));
             return;
         }
-        body.appendChild(App.messageDiff.buildDiffView({ files: cached.files }));
+        const resolved = resolveVisibleFiles(round, files);
+        if (!resolved.visible.length) {
+            body.appendChild(el("div", "round-diff-state", "本轮文件均已确认处理"));
+            return;
+        }
+        renderFilesWithActions(body, round, resolved);
     }
     /** 展开内容懒加载：缓存命中（changes 一致）直接渲染，否则请求一次。 */
     function ensureLoaded(block, round, force) {
@@ -280,8 +680,12 @@ window.App = window.App || {};
             }
             if (fresh && !touchedByRound[String(r)])
                 block.remove();
+            else if (isRoundResolved(r))
+                block.remove(); // 整轮已确认：撤栏
         });
         Object.keys(touchedByRound).forEach(function (r) {
+            if (isRoundResolved(r))
+                return; // 整轮已确认：不再建栏
             const anchor = roundAnchor(r);
             if (!anchor || !anchor.parentNode)
                 return; // 本轮未渲染（分页窗口外）
@@ -350,6 +754,8 @@ window.App = window.App || {};
         catch (_) { /* 无定时器环境保持高亮 */ }
     }
     // ---------- 弹窗（locate 回退路径保留） ----------
+    let modalRound = null;
+    let modalFiles = [];
     function modalEls() {
         return {
             modal: document.getElementById("roundDiffModal"),
@@ -359,6 +765,8 @@ window.App = window.App || {};
     }
     function close() {
         const { modal, body } = modalEls();
+        modalRound = null;
+        modalFiles = [];
         if (!modal)
             return;
         modal.classList.add("hidden");
@@ -384,6 +792,7 @@ window.App = window.App || {};
             return;
         if (title)
             title.textContent = "本轮文件改动";
+        modalRound = num;
         modal.classList.remove("hidden");
         modal.setAttribute("aria-hidden", "false");
         showState("加载中…");
@@ -393,26 +802,29 @@ window.App = window.App || {};
                 close();
                 return;
             } // 会话已切换
-            const files = (data && data.files) || [];
-            if (!files.length) {
-                showState("本轮无文件改动");
-                return;
-            }
-            const { body } = modalEls();
-            if (!body)
-                return;
-            body.innerHTML = "";
-            const stats = data.stats || {};
-            if (stats.files) {
-                const bar = el("div", "round-diff-stats");
-                bar.textContent = stats.files + " 个文件（+" + (stats.added || 0) + " / -" + (stats.removed || 0) + "）";
-                body.appendChild(bar);
-            }
-            body.appendChild(App.messageDiff.buildDiffView({ files: files }));
+            modalFiles = (data && data.files) || [];
+            renderModalBody(num, (data && data.stats) || null);
         }, function (err) {
             const msg = (err && (err.detail || err.message)) || "加载失败";
             showState("加载失败：" + msg + "（可关闭重试）");
         });
+    }
+    function renderModalBody(num, stats) {
+        const { body } = modalEls();
+        if (!body)
+            return;
+        body.innerHTML = "";
+        const resolved = resolveVisibleFiles(num, modalFiles);
+        if (!resolved.visible.length) {
+            showState(modalFiles.length ? "本轮文件均已确认处理" : "本轮无文件改动");
+            return;
+        }
+        if (stats && stats.files) {
+            const bar = el("div", "round-diff-stats");
+            bar.textContent = stats.files + " 个文件（+" + (stats.added || 0) + " / -" + (stats.removed || 0) + "）";
+            body.appendChild(bar);
+        }
+        renderFilesWithActions(body, num, resolved);
     }
     App.roundDiff = {
         open: open,

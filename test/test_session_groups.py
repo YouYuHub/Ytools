@@ -35,7 +35,7 @@ def _new_sid(prefix: str = "grp") -> str:
 
 
 def test_group_registry_crud():
-    """注册表 CRUD：新建、重命名、折叠、排序、删除。"""
+    """注册表 CRUD：新建、重命名、折叠、隐藏、排序、删除。"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "sidecars").mkdir(parents=True, exist_ok=True)
@@ -48,6 +48,7 @@ def test_group_registry_crud():
             g2 = create_session_group("学习")
             assert g1["id"].startswith("g-") and g1["name"] == "工作"
             assert g1["collapsed"] is False
+            assert g1["hidden"] is False, "新建分组默认不隐藏"
             assert [g["name"] for g in list_session_groups()] == ["工作", "学习"]
 
             # 同名幂等：返回既有分组，不新增
@@ -62,6 +63,14 @@ def test_group_registry_crud():
             update_session_group(g1["id"], collapsed=False)
             fetched = [g for g in list_session_groups() if g["id"] == g1["id"]][0]
             assert fetched["name"] == "项目A" and fetched["collapsed"] is False
+
+            # 隐藏开关：只改隐藏，不动其它字段；缺字段老数据读出视为 False
+            update_session_group(g1["id"], hidden=True)
+            fetched = [g for g in list_session_groups() if g["id"] == g1["id"]][0]
+            assert fetched["hidden"] is True and fetched["name"] == "项目A"
+            update_session_group(g1["id"], hidden=False)
+            fetched = [g for g in list_session_groups() if g["id"] == g1["id"]][0]
+            assert fetched["hidden"] is False
 
             # 空名/不存在
             try:
@@ -215,6 +224,15 @@ def test_group_routes_end_to_end():
                     gid, chat_router.SessionGroupUpdateRequest(name="改名后", collapsed=True))
                 body = json.loads(resp.body)
                 assert body["group"]["name"] == "改名后" and body["group"]["collapsed"] is True
+                assert body["group"]["hidden"] is False, "新建分组默认不隐藏"
+
+                # 隐藏开关
+                resp = await chat_router.update_chat_session_group(
+                    gid, chat_router.SessionGroupUpdateRequest(hidden=True))
+                assert json.loads(resp.body)["group"]["hidden"] is True
+                resp = await chat_router.update_chat_session_group(
+                    gid, chat_router.SessionGroupUpdateRequest(hidden=False))
+                assert json.loads(resp.body)["group"]["hidden"] is False
 
                 # 归属：会话不存在 → 400
                 try:

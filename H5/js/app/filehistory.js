@@ -548,6 +548,7 @@ window.App = window.App || {};
         cleanupHistories: cleanupHistories,
         keepAll: keepAll,
         revertAll: revertAll,
+        askConfirm: askConfirm, // 通用二次确认框（轮次汇总保留/撤销复用）
         collectFileExts: collectFileExts, // 测试钩子：后缀选项统计
         matchExtFilter: matchExtFilter, // 测试钩子：后缀命中判断
     };

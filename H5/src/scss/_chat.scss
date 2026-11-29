@@ -835,6 +835,41 @@ html[data-theme="dark"] .msg .msg-bubble:not(.msg-edit-bubble) {
   font-size: inherit;
   &:hover { text-decoration: underline; }
 }
+// 单轮保留/撤销操作区：整轮工具条 + 单文件头按钮（小幽灵按钮，危险项红色）
+.round-diff-round-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+.round-diff-round-label {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.round-diff-file-actions {
+  display: inline-flex;
+  gap: 6px;
+  margin-left: auto;
+  cursor: default;
+}
+.round-diff-btn {
+  padding: 2px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+  cursor: pointer;
+  white-space: nowrap;
+  &:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
+  &.is-danger { color: var(--danger); border-color: var(--danger-border, var(--border)); }
+  &.is-danger:hover:not(:disabled) { background: var(--danger-bg, var(--bg-hover)); color: var(--danger); }
+  &:disabled { opacity: 0.45; cursor: not-allowed; }
+}
 
 html[data-theme="dark"] {
   .diff-num.is-add,

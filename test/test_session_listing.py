@@ -140,3 +140,52 @@ def test_recovery_silent_without_checkpoint_but_warns_on_corrupt_one(tmp_path, m
         session_listing.recover_pending_sessions(threading.Event())
     assert "clean_chat.jsonl.pending" not in caplog.text
     assert "broken_chat.jsonl.pending" in caplog.text
+
+
+def _write_five_histories(tmp_path):
+    for day in range(1, 6):
+        sid = "s%d" % day
+        write_history(tmp_path, sid, {"title": "t-" + sid, "updated_at": "2026-10-%02d 12:00:00" % day, "user_questions": []})
+
+
+def test_summaries_page_slices_sorted_rows_and_reports_total(tmp_path, monkeypatch):
+    monkeypatch.setattr(chat_memory, "HISTORY_ROOT", tmp_path)
+    _write_five_histories(tmp_path)
+    page, total = session_listing.list_session_summaries_page(limit=2, offset=0)
+    assert total == 5
+    assert [row["id"] for row in page] == ["s5", "s4"]
+    page, total = session_listing.list_session_summaries_page(limit=2, offset=2)
+    assert total == 5
+    assert [row["id"] for row in page] == ["s3", "s2"]
+    page, total = session_listing.list_session_summaries_page(limit=2, offset=4)
+    assert [row["id"] for row in page] == ["s1"]
+    page, total = session_listing.list_session_summaries_page(limit=2, offset=9)
+    assert page == [] and total == 5
+    # limit 缺省 = 取 offset 之后全部；全量函数行为不变
+    page, total = session_listing.list_session_summaries_page(offset=3)
+    assert [row["id"] for row in page] == ["s2", "s1"] and total == 5
+    assert [row["id"] for row in session_listing.list_session_summaries()] == ["s5", "s4", "s3", "s2", "s1"]
+
+
+def test_summaries_route_paged_shape_and_validation(tmp_path, monkeypatch):
+    from routers.chat_router import api_chat_router
+    monkeypatch.setattr(chat_memory, "HISTORY_ROOT", tmp_path)
+    _write_five_histories(tmp_path)
+    app = FastAPI(); app.include_router(api_chat_router)
+    with TestClient(app) as client:
+        # 不传分页参数：历史形状（数组）
+        legacy = client.get("/chat_history/summaries")
+        assert legacy.status_code == 200 and isinstance(legacy.json(), list)
+        # 传分页参数：{sessions, total, limit, offset}
+        paged = client.get("/chat_history/summaries", params={"limit": 2, "offset": 1})
+        assert paged.status_code == 200
+        body = paged.json()
+        assert body["total"] == 5 and body["limit"] == 2 and body["offset"] == 1
+        assert [row["id"] for row in body["sessions"]] == ["s4", "s3"]
+        # 只传 offset 也进分页形状
+        only_offset = client.get("/chat_history/summaries", params={"offset": 4})
+        assert only_offset.json()["total"] == 5
+        assert [row["id"] for row in only_offset.json()["sessions"]] == ["s1"]
+        # 非法参数 400
+        assert client.get("/chat_history/summaries", params={"limit": 0}).status_code == 400
+        assert client.get("/chat_history/summaries", params={"offset": -1}).status_code == 400

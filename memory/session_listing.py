@@ -47,7 +47,7 @@ def _summary(path: Path, session_id: str) -> dict | None:
     }
 
 
-def list_session_summaries(session_id: str | None = None, archive_scope: str = "active", *, archive_entries=None) -> list[dict]:
+def _collect_session_summaries(session_id: str | None = None, archive_scope: str = "active", *, archive_entries=None) -> list[dict]:
     from memory import chat_memory
     from memory.session_archives import snapshot, status
     from memory.session_catalog import BLOCKED, rows as catalog_rows
@@ -106,6 +106,35 @@ def list_session_summaries(session_id: str | None = None, archive_scope: str = "
     # recency afterwards. Filename is a deterministic tie breaker.
     rows.sort(key=lambda row: (row["updated_at"], row["created_at"], row["filename"]), reverse=True)
     return rows
+
+
+def list_session_summaries(session_id: str | None = None, archive_scope: str = "active", *, archive_entries=None) -> list[dict]:
+    """全量会话摘要（历史行为：无分页，调用方自行过滤/排序后的二次加工）。"""
+    return _collect_session_summaries(session_id, archive_scope, archive_entries=archive_entries)
+
+
+def list_session_summaries_page(
+    session_id: str | None = None,
+    archive_scope: str = "active",
+    *,
+    archive_entries=None,
+    limit: int | None = None,
+    offset: int = 0,
+) -> tuple[list[dict], int]:
+    """分页会话摘要，返回 (本页行, 总数)。
+
+    注意：排序键取自各会话首行 _meta（catalog.updated 只在生命周期变更时
+    更新，不能做「最近」排序），因此分页是“全量收集→排序→切片”，每页请求
+    仍有 O(N) 首行读取成本。调用方不要用小页循环拉全量（会数倍放大后端
+    工作量）；该接口面向“只要前 N 条”的轻客户端，大列表请单次取数 + 前端
+    虚拟滚动。
+    """
+    rows = _collect_session_summaries(session_id, archive_scope, archive_entries=archive_entries)
+    total = len(rows)
+    start = max(0, int(offset or 0))
+    if limit is None:
+        return rows[start:], total
+    return rows[start:start + max(0, int(limit))], total
 
 
 def recover_pending_sessions(stop: threading.Event) -> None:

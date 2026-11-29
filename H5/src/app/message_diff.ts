@@ -64,12 +64,14 @@
     }
   }
 
-  function buildDiffView(diffObj: any): any {
+  function buildDiffView(diffObj: any, options?: any): any {
     if (diffObj && Array.isArray(diffObj.files)) {
       const batch = el("div", "diff-batch");
+      const fileActions = options && typeof options.fileActions === "function" ? options.fileActions : null;
       diffObj.files.forEach(function (file: any) {
         if (!file || typeof file !== "object") return;
         const section = el("details", "diff-file");
+        if (file.key != null) section.dataset.key = String(file.key);
         const head = el("summary", "diff-file-head");
         const action = ({ add: "新建", update: "修改", delete: "删除" } as Record<string, string>)[file.action] || "变更";
         head.appendChild(el("span", "diff-file-path", file.display_path || file.path || "文件"));
@@ -78,6 +80,8 @@
           head.appendChild(el("span", "diff-num is-add", "+" + file.lines_added));
           head.appendChild(el("span", "diff-num is-del", "-" + file.lines_removed));
         } else head.appendChild(el("span", "diff-title", "统计不可用"));
+        // 可选的单文件操作区（轮次汇总用；工具结果视图不传，保持只读）
+        if (fileActions) fileActions(file, section, head);
         section.appendChild(head);
         let rendered = false;
         function show(): void {

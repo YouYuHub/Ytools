@@ -6,17 +6,17 @@ const path=require('node:path');
 const {stripTypeScriptTypes}=require('node:module');
 const source=stripTypeScriptTypes(fs.readFileSync(path.join(__dirname,'../src/app/sessions.ts'),'utf8'));
 function setup(){
-  const list={children:[],appendChild(n){this.children.push(n);n.parent=this;},
+  const list={children:[],scrollTop:0,clientHeight:0,appendChild(n){this.children.push(n);n.parent=this;},
     querySelector(selector){return this.querySelectorAll(selector)[0]||null;},
     querySelectorAll(selector){return this.children.filter(n=>selector.split(', ').some(s=>s.startsWith('.')?n.className===s.slice(1):s==='[data-session="'+n.dataset.session+'"]'));}};
-  function el(tag,cls,text){return {className:cls,dataset:{},textContent:text,remove(){list.children=list.children.filter(n=>n!==this);}};}
+  function el(tag,cls,text){return {className:cls,dataset:{},textContent:text,style:{},isConnected:true,remove(){list.children=list.children.filter(n=>n!==this);}};}
   const timers=new Map();let timerId=0;
   const opened=[],groupRows=[],notices=[];
   const ctx={state:{sessionId:null,sessionRecency:{}},input:{value:''},sessionOpenSeq:0,
     localStorage:new (class{constructor(){this.m=new Map();}getItem(k){return this.m.has(String(k))?this.m.get(String(k)):null;}setItem(k,v){this.m.set(String(k),String(v));}removeItem(k){this.m.delete(String(k));}})(),
     SessionUtils:require('../js/session_utils.js'),SessionListUtils:require('../js/session_list_utils.js'),
-    sessionList:list,API:{},App:{sessionGroups:{render:rows=>groupRows.push(rows)}},
-    el,toast:msg=>notices.push(msg),bulkMode:false,syncBulkSelectionUi(){},refreshSessionFades(){},
+    sessionList:list,API:{},App:{sessionGroups:{render:rows=>groupRows.push(rows),upsertRow(){},removeSession(){}}},
+    el,toast:msg=>notices.push(msg),bulkMode:false,syncBulkSelectionUi(){},refreshSessionFades(){},closeSessionMenus(){},markActiveSession(){},setSessionNameText(){return false;},
     buildSessionItem(id,title){const n=el('div','session-item',title);n.dataset.session=id;return n;},
     renderBulkGroupedView(){ctx.bulkRows=ctx.rows();},
     setTimeout(fn){const id=++timerId;timers.set(id,fn);return id;},clearTimeout(id){timers.delete(id);},
@@ -31,16 +31,17 @@ function setup(){
 }
 const rows=()=>Array.from({length:130},(_,i)=>({id:'s'+i,title:'标题'+i,updated_at:'2026-10-17 12:00:00',created_at:'',group_id:i%2?'g':null}));
 
-test('one batch request replaces N meta requests; first 50 render immediately and all data reaches groups/bulk mode',async()=>{
+test('one batch request replaces N meta requests; window renders subset and all data reaches groups/bulk mode',async()=>{
   const x=setup();let calls=0;
   x.ctx.API.listSessionSummaries=async()=>{calls++;return rows();};
   x.ctx.API.getSessionMeta=()=>{throw Error('must not request individual metadata');};
   await x.ctx.loadSessions();assert.equal(calls,1);
-  assert.equal(x.list.children.length,50);assert.equal(x.groupRows.at(-1).length,130);
+  // 虚拟窗口：视口 600/步长 40 + 上下 15 overscan = 30 行 + 底部占位条
+  assert.equal(x.list.children.length,31);assert.equal(x.groupRows.at(-1).length,130);
   x.ctx.bulkMode=true;x.ctx.renderSessionItems();x.drain();
   assert.equal(x.ctx.bulkRows.length,130);assert.equal(x.list.children.length,0);
   x.ctx.bulkMode=false;x.ctx.renderSessionItems();x.drain();
-  assert.equal(x.list.children.length,130);
+  assert.equal(x.list.children.length,31);
 });
 
 test('refresh failure retains old rows and late loads cannot overwrite the newer list',async()=>{
@@ -60,7 +61,7 @@ test('initial navigation is independent of the slow list and protects user navig
   const list=x.ctx.loadSessions(),initial=x.ctx.openInitialSession('s100');
   releaseTarget([{id:'s100'}]);await initial;
   assert.deepEqual(x.opened,['s100']);assert.equal(x.list.children[0].className,'empty-tip');
-  releaseList(rows());await list;x.drain();assert.equal(x.list.children.length,130);
+  releaseList(rows());await list;x.drain();assert.equal(x.list.children.length,31);
   const late=x.ctx.openInitialSession('other');x.ctx.sessionOpenSeq++;
   releaseTarget([{id:'other'}]);await late;assert.deepEqual(x.opened,['s100']);
   const typing=x.ctx.openInitialSession('other');x.ctx.input.value='用户正在输入';

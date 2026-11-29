@@ -13,7 +13,7 @@
     const UNGROUPED_KEY = "__ungrouped__";
     /**
      * 规整分组列表：过滤非法条目、按 order/created_at 稳定排序。
-     * 输出结构统一为 { id, name, collapsed, order, createdAt }。
+     * 输出结构统一为 { id, name, collapsed, hidden, order, createdAt }（缺 hidden 老数据视为可见）。
      */
     function normalizeGroups(raw) {
         const list = Array.isArray(raw) ? raw : [];
@@ -32,6 +32,7 @@
                 id: id,
                 name: name.slice(0, GROUP_NAME_MAX),
                 collapsed: Boolean(entry.collapsed),
+                hidden: Boolean(entry.hidden),
                 createdAt: String(entry.created_at == null ? "" : entry.created_at),
             });
         });

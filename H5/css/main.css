@@ -996,6 +996,36 @@ body.bulk-mode .panel .session-groups {
   width: 15px;
   height: 15px;
 }
+.panel .session-groups .session-groups-head .session-groups-eye {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+.panel .session-groups .session-groups-head .session-groups-eye:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.panel .session-groups .session-groups-head .session-groups-eye .icon {
+  width: 15px;
+  height: 15px;
+}
+.panel .session-groups .session-groups-head .session-groups-eye .icon-eye {
+  display: none;
+}
+.panel .session-groups .session-groups-head .session-groups-eye.active {
+  color: var(--accent);
+}
+.panel .session-groups .session-groups-head .session-groups-eye.active .icon-eye-off {
+  display: none;
+}
+.panel .session-groups .session-groups-head .session-groups-eye.active .icon-eye {
+  display: block;
+}
 .panel .session-groups.open .session-groups-head .session-groups-caret {
   transform: rotate(90deg);
 }
@@ -1070,6 +1100,9 @@ html[data-theme=dark] .panel .session-groups.pinned .session-groups-head .sessio
 .panel .session-group.expanded .session-group-caret {
   transform: rotate(90deg);
 }
+.panel .session-group.is-hidden-group {
+  opacity: 0.55;
+}
 .panel .session-group .session-group-actions {
   display: none;
   width: 24px;
@@ -1115,11 +1148,16 @@ html[data-theme=dark] .panel .session-groups.pinned .session-groups-head .sessio
   flex-direction: column;
   gap: 2px;
 }
+.panel .session-list .session-virtual-spacer {
+  flex-shrink: 0;
+  width: 100%;
+}
 .panel .session-list .session-item {
   display: flex;
   align-items: center;
   width: 100%;
   min-height: 38px;
+  flex-shrink: 0;
   padding: 0 4px;
   border-radius: var(--radius-sm);
   font-size: 14px;
@@ -2469,6 +2507,56 @@ html[data-theme=dark] .msg .msg-bubble:not(.msg-edit-bubble) {
 }
 .round-diff-retry:hover {
   text-decoration: underline;
+}
+
+.round-diff-round-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.round-diff-round-label {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.round-diff-file-actions {
+  display: inline-flex;
+  gap: 6px;
+  margin-left: auto;
+  cursor: default;
+}
+
+.round-diff-btn {
+  padding: 2px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.round-diff-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.round-diff-btn.is-danger {
+  color: var(--danger);
+  border-color: var(--danger-border, var(--border));
+}
+.round-diff-btn.is-danger:hover:not(:disabled) {
+  background: var(--danger-bg, var(--bg-hover));
+  color: var(--danger);
+}
+.round-diff-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 html[data-theme=dark] .diff-num.is-add,

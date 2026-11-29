@@ -149,7 +149,7 @@ H5 客户端将执行阶段与连接状态分别记录：`[DONE]` 表示流正�
 | 接口 | 方法 | 参数 | 返回 |
 |---|---|---|---|
 | /chat_history/sessions | GET | - | 会话文件名列表 `["default_chat.jsonl", ...]` |
-| /chat_history/summaries | GET | session_id?, archive_scope=active/archived/all（默认active）, with_archive_state? | 批量轻量摘要 `[{id, filename, title, updated_at, created_at, group_id}]`；范围过滤后只读对应首行，在后台线程执行，不初始化管理器。with_archive_state=true 返回 `{sessions, archived_ids}`，不下载归档摘要。指定 session_id 只查该会话，打开归档需传 all；不存在返回空数组，不创建文件。详见 [归档说明](session_archives.md) |
+| /chat_history/summaries | GET | session_id?, archive_scope=active/archived/all（默认active）, with_archive_state?, limit?(正整数), offset?(默认0) | 批量轻量摘要 `[{id, filename, title, updated_at, created_at, group_id}]`；范围过滤后只读对应首行，在后台线程执行，不初始化管理器。with_archive_state=true 返回 `{sessions, archived_ids}`，不下载归档摘要。指定 session_id 只查该会话，打开归档需传 all；不存在返回空数组，不创建文件。传 limit/offset 任一进入分页形状 `{sessions, total, limit, offset}`（with_archive_state 时追加 archived_ids）；分页是“全量收集→排序→切片”（排序键取自首行 _meta，catalog 不能排序），每页请求仍有 O(N) 首行成本，不要用小页循环拉全量。详见 [归档说明](session_archives.md) |
 | /chat_history/search | GET | q(1–200字符), limit(1–100,默认40), offset(默认0), revision?, archive_scope=active/archived/all（默认active） | 所选范围内的会话文字搜索；范围外跳过正文索引更新及文字匹配，返回文件名、片段与轮次/事件定位，详见 [会话全文搜索](history_search.md)。分页期间记录或归档状态变化返回409 |
 | /chat_history/file | GET | session_id | 下载会话 JSONL 文件（首行 `_meta` 元数据） |
 | /chat_history/page | GET | session_id；limit 默认 20（1–100）；before 或 around；revision?；include_questions? | 完整轮次分页、绝对轮次偏移、轻量问题索引；内容版本改变返回 409；检查点合并回退原路径。见 [历史分页](history_paging.md) |
@@ -162,14 +162,14 @@ H5 客户端将执行阶段与连接状态分别记录：`[DONE]` 表示流正�
 | /chat_history/export_zip | GET | session_ids(逗号分隔，≤100 个) | 始终返回 ZIP；`Content-Disposition` 带 UTF-8 文件名（单会话 `<id>_chat.zip` / 多会话 `ytools_sessions_<时间戳>.zip`），`X-Skipped-Sessions` 列出不存在的会话；manifest v3 携带分组和仅所选会话配置的权限 SQLite 快照；详见下方「会话分享 / 导入」 |
 | /chat_history/import_preview | POST | 见下方说明 | 见下方说明 |
 | /chat_history/import_package | POST | 见下方说明 | 见下方说明 |
-| /chat_history/groups | GET | - | `{groups: [{id, name, created_at, collapsed}], assignments: {session_id: group_id}}`；分组定义读本账户 `history_files/users/<user_id>/session_groups.json`，归属扫描各会话首行 `_meta.group_id`（只读首行，损坏文件跳过） |
+| /chat_history/groups | GET | - | `{groups: [{id, name, created_at, collapsed, hidden}], assignments: {session_id: group_id}}`；分组定义读本账户 `history_files/users/<user_id>/session_groups.json`，归属扫描各会话首行 `_meta.group_id`（只读首行，损坏文件跳过） |
 | /chat_history/groups | POST | `{name}` | `{state, group}`；新建分组，**同名幂等**（返回既有分组）；空名报 400；名称折叠控制字符并截断 40 字 |
-| /chat_history/groups/{group_id} | PUT | `{name?, collapsed?}` | `{state, group}`；重命名分组 / 更新折叠状态（字段省略 = 不修改）；分组不存在报 400 |
+| /chat_history/groups/{group_id} | PUT | `{name?, collapsed?, hidden?}` | `{state, group}`；重命名分组 / 更新折叠状态 / 更新隐藏状态（字段省略 = 不修改）；分组不存在报 400 |
 | /chat_history/groups/{group_id} | DELETE | - | `{state, group_id, removed, released_sessions}`；删除分组并**连带解除其全部成员会话的 `_meta.group_id`**（成员回到未分组，不删会话本身） |
 | /chat_history/group_assign | PUT | `{session_id, group_id}` | `{state, session_id, group_id}`；把会话加入分组；`group_id` 传 null/空串 = 移出分组；分组或会话不存在报 400 |
 | /chat_history/remove_media_tag | POST | `{tag(必填), replacement?(默认"用户已删除/文件不存在"), session_id?(默认"default")}` | 在会话历史 JSONL 中把指定媒体伪标签原文替换为占位说明文本；前端删除消息中渲染的 `<image>/<audio>/<video>/<pdf>` 控件时调用，替换后该轮历史回传给模型时只看到占位说明；tag 为空 400 |
 
-> **会话分组（`_meta.group_id` + 按账户 `session_groups.json`）**：归属真源为会话首行 `_meta.group_id`（缺失/None = 未分组，由 `_recompute_meta_from_entries` 做格式规范化：非字符串/空白自动清除）；分组定义真源为本账户小 JSON `history_files/users/<user_id>/session_groups.json`（`{"groups": [...]}`，按账户锁 + 原子写，损坏抛错不静默）。归组写入**不改动 `updated_at`**（不扰乱「最近」排序）；会话删除时归属随文件消失、无需维护注册表；分组删除时先解除全部成员归属再移除条目。分组名上限 40 字符（控制字符折叠为空格），列表按创建时间排序。前端分组区位于侧边栏「最近」上方：悬停/点击标题展开，右上角 + 新建，分组可折叠/重命名/删除，会话菜单「分组」选择器可移入/移出/新建并移入。
+> **会话分组（`_meta.group_id` + 按账户 `session_groups.json`）**：归属真源为会话首行 `_meta.group_id`（缺失/None = 未分组，由 `_recompute_meta_from_entries` 做格式规范化：非字符串/空白自动清除）；分组定义真源为本账户小 JSON `history_files/users/<user_id>/session_groups.json`（`{"groups": [...]}`，按账户锁 + 原子写，损坏抛错不静默）。归组写入**不改动 `updated_at`**（不扰乱「最近」排序）；会话删除时归属随文件消失、无需维护注册表；分组删除时先解除全部成员归属再移除条目。分组名上限 40 字符（控制字符折叠为空格），列表按创建时间排序。前端分组区位于侧边栏「最近」上方：悬停/点击标题展开，右上角 + 新建，分组可折叠/重命名/删除/隐藏（标题栏眼睛按钮切换是否显示隐藏分组，隐藏分组显示时淡化），会话菜单「分组」选择器可移入/移出/新建并移入。
 >
 > **`_meta.upload_id`（可选字段）**：本会话上传文件所在目录名（账号会话目录下 `files/` 或 `uploads/<upload_id>/`，字段名沿用 upload_id）。上传目录按**上传时前端传入的 `session_id`** 命名，可能与聊天会话文件名不一致，故记录于此。删除会话时删除整个账号会话目录。
 

@@ -11,6 +11,7 @@
   const { state, $, el, toast } = App;
 
   const OPEN_KEY = "ytools-session-groups-open";
+  const SHOW_HIDDEN_KEY = "ytools-session-groups-show-hidden";
 
   const host = $("#sessionGroups");
   if (!host) return; // HTML 未接线时静默停用（不影响会话列表）
@@ -18,6 +19,7 @@
   const body = $("#sessionGroupsBody");
   const countNode = $("#sessionGroupsCount");
   const addBtn = $("#sessionGroupAddBtn");
+  const hiddenBtn = $("#sessionGroupHiddenBtn");
 
   const deleteModal = $("#groupDeleteModal");
   const deleteConfirmBtn = $("#groupDeleteConfirm");
@@ -27,6 +29,7 @@
   let rows: any = [];          // 最近一次会话行 [{id,title,...}]（由 loadSessions 注入）
   let pinned = readPinned();  // 点击固定展开
   let hoverOpen = false;      // 悬停临时展开
+  let showHidden = readShowHidden(); // 显示隐藏分组（类资源管理器）
   let pendingDeleteGroup: any = null;
 
   // ---------- 展开状态（点击固定 + 悬停临时） ----------
@@ -35,6 +38,17 @@
   }
   function writePinned(value: any): void {
     try { localStorage.setItem(OPEN_KEY, value ? "1" : "0"); } catch (_) { /* 忽略 */ }
+  }
+  function readShowHidden(): boolean {
+    try { return localStorage.getItem(SHOW_HIDDEN_KEY) === "1"; } catch (_) { return false; }
+  }
+  function writeShowHidden(value: any): void {
+    try { localStorage.setItem(SHOW_HIDDEN_KEY, value ? "1" : "0"); } catch (_) { /* 忽略 */ }
+  }
+  /** 当前应展示的分组：默认过滤隐藏分组，showHidden 打开时全显。 */
+  function visibleGroups(): any {
+    if (showHidden) return groups.slice();
+    return groups.filter(function (group: any) { return !group.hidden; });
   }
   window.addEventListener("ytools-preferences-change", () => { pinned = readPinned(); applyOpenState(); });
   function isOpen(): boolean { return pinned || hoverOpen; }
@@ -82,7 +96,21 @@
   // ---------- 渲染 ----------
   function updateCount(): void {
     if (!countNode) return;
-    countNode.textContent = groups.length ? String(groups.length) : "";
+    const visible = visibleGroups();
+    if (!groups.length) { countNode.textContent = ""; return; }
+    // 有隐藏分组且未展示时显示 可见/全部，否则只显示数量
+    countNode.textContent = (visible.length !== groups.length)
+      ? visible.length + "/" + groups.length : String(groups.length);
+  }
+
+  /** 眼睛按钮视觉：显示隐藏模式下高亮 + 换眼形图标 + 提示文案。 */
+  function updateEyeBtn(): void {
+    if (!hiddenBtn) return;
+    hiddenBtn.classList.toggle("active", showHidden);
+    hiddenBtn.setAttribute("aria-pressed", showHidden ? "true" : "false");
+    const label = showHidden ? "隐藏已隐藏的分组" : "显示隐藏的分组";
+    hiddenBtn.title = label;
+    hiddenBtn.setAttribute("aria-label", label);
   }
 
   /** 溢出淡出标记（分组区独立实现：会话列表的 refreshSessionFades 只作用于 #sessionList）。 */
@@ -101,7 +129,8 @@
   }
 
   function buildGroupBlock(group: any): any {
-    const block = el("div", "session-group" + (group.collapsed ? "" : " expanded"));
+    const block = el("div", "session-group" + (group.collapsed ? "" : " expanded") +
+      (group.hidden ? " is-hidden-group" : ""));
     block.dataset.group = group.id;
 
     const headRow = el("div", "session-group-head");
@@ -154,12 +183,17 @@
     // 接任查找会串到「最近」列表中的同名行
     if (App.stopTitleMarqueeIn) App.stopTitleMarqueeIn(body);
     body.innerHTML = "";
+    const visible = visibleGroups();
     if (!groups.length) {
       body.appendChild(el("div", "session-groups-empty", "暂无分组，点右上角 + 新建"));
+    } else if (!visible.length) {
+      body.appendChild(el("div", "session-groups-empty",
+        "已隐藏 " + groups.length + " 个分组，点眼睛图标查看"));
     } else {
-      groups.forEach(function (group: any) { body.appendChild(buildGroupBlock(group)); });
+      visible.forEach(function (group: any) { body.appendChild(buildGroupBlock(group)); });
     }
     updateCount();
+    updateEyeBtn();
     applyOpenState();
     // 多选模式的分组视图依赖分组数据：数据变化时同步重建（未接线时无操作）
     if (App.refreshBulkGroupedView) App.refreshBulkGroupedView();
@@ -219,7 +253,7 @@
     host.style.display = keyword ? "none" : "";
   }
 
-  // ---------- 分组折叠 / 重命名 / 删除 ----------
+  // ---------- 分组折叠 / 隐藏 / 重命名 / 删除 ----------
   function toggleGroupCollapsed(group: any): void {
     group.collapsed = !group.collapsed;
     render();
@@ -228,6 +262,23 @@
       render();
       toast("分组状态保存失败：" + err.message);
     });
+  }
+
+  /** 单个分组隐藏开关：乐观更新 + 失败回滚（与折叠切换同模式）。 */
+  function toggleGroupHidden(group: any): void {
+    group.hidden = !group.hidden;
+    render();
+    API.updateSessionGroup(group.id, { hidden: group.hidden }).catch(function (err: any) {
+      group.hidden = !group.hidden;
+      render();
+      toast("分组隐藏状态保存失败：" + err.message);
+    });
+  }
+
+  function toggleShowHidden(): void {
+    showHidden = !showHidden;
+    writeShowHidden(showHidden);
+    render();
   }
 
   function closeGroupMenus(): void {
@@ -259,6 +310,8 @@
 
   const RENAME_ICON = '<svg class="icon" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
   const DELETE_ICON = '<svg class="icon" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m2 0v14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V6"/></svg>';
+  const EYE_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+  const EYE_OFF_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
 
   function toggleGroupMenu(group: any, anchor: any): void {
     const existing: any = document.querySelector(".session-group-menu");
@@ -272,6 +325,8 @@
     const menu = el("div", "menu session-group-menu");
     menu.dataset.group = group.id;
     menu.appendChild(menuButton("重命名", RENAME_ICON, function () { startGroupRename(group); }));
+    menu.appendChild(menuButton(group.hidden ? "取消隐藏" : "隐藏分组",
+      group.hidden ? EYE_ICON : EYE_OFF_ICON, function () { toggleGroupHidden(group); }));
     menu.appendChild(menuButton("删除", DELETE_ICON, function () { openGroupDeleteModal(group); }, "danger"));
     document.body.appendChild(menu);
     positionMenu(menu, anchor);
@@ -523,7 +578,7 @@
 
   // ---------- 事件接线 ----------
   head.addEventListener("click", function (event: any) {
-    if (event.target.closest(".session-groups-add")) return;
+    if (event.target.closest(".session-groups-add, .session-groups-eye")) return;
     togglePinned();
   });
   head.addEventListener("keydown", function (event: any) {
@@ -535,6 +590,10 @@
   addBtn.addEventListener("click", function (event: any) {
     event.stopPropagation();
     startNewGroup();
+  });
+  if (hiddenBtn) hiddenBtn.addEventListener("click", function (event: any) {
+    event.stopPropagation();
+    toggleShowHidden();
   });
   host.addEventListener("mouseenter", function () {
     hoverOpen = true;

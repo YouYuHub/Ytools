@@ -153,6 +153,8 @@ const api_url = (typeof location !== "undefined" && /^https?:$/.test(location.pr
     const params = new URLSearchParams({ archive_scope: options.archiveScope || (sessionId == null ? "active" : "all") });
     if (sessionId != null) params.set("session_id", sessionId);
     if (options.withArchiveState) params.set("with_archive_state", "true");
+    if (options.limit != null) params.set("limit", String(options.limit));
+    if (options.offset) params.set("offset", String(options.offset));
     return request("/chat_history/summaries?" + params.toString());
   }
 
@@ -286,7 +288,7 @@ const api_url = (typeof location !== "undefined" && /^https?:$/.test(location.pr
     });
   }
 
-  /** 重命名分组 / 更新折叠状态（字段省略表示不修改）。 */
+  /** 重命名分组 / 更新折叠状态 / 更新隐藏状态（字段省略表示不修改）。 */
   function updateSessionGroup(groupId: any, payload: any) {
     return request("/chat_history/groups/" + encodeURIComponent(groupId), {
       method: "PUT",

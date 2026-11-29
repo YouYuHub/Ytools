@@ -462,6 +462,11 @@
     if (isInitialRender) {
       flushRenderedTail(ctx);
     }
+    // 渲染收尾同步轮底汇总块：逐气泡同步只覆盖到“上一个”用户节点，
+    // 本次渲染的最后一轮（块建在用户气泡后、正文/用量在其后追加）若无后续
+    // 气泡触发，会永远卡在轮中；窗口重建后无其它触发器（静默期无请求），
+    // 必须在这里补一次（幂等，无改动时零 DOM 操作）。
+    if (App.roundDiff && typeof App.roundDiff.syncBlocks === "function") App.roundDiff.syncBlocks();
   }
 
   // 仅在读到边缘或点击时加载，不进行整段历史的后台回填。
@@ -609,6 +614,9 @@
     App.updateCodeblockCopyButtons();
     // 回灌段可能包含 ask_user 卡片：与主渲染收尾同口径刷新可答性
     App.refreshAskBlockStates();
+    // 回灌段在离屏 fragment 里构建（插入前同步看不到新节点）：插入完成后补一次
+    // 轮底汇总块同步，否则新回灌轮次的块直到下次触发器（聚焦/工具结果）才出现。
+    if (App.roundDiff && typeof App.roundDiff.syncBlocks === "function") App.roundDiff.syncBlocks();
   }
 
   // 初始渲染收尾：插入前后翻阅入口；搜索定位自行滚动，普通打开贴底。

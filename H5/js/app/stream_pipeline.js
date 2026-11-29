@@ -322,7 +322,10 @@
                     finalizeFastForward();
                 }
                 finally {
-                    if (App.processGroups && App.releaseSync)
+                    // 注意守卫路径：releaseSync 挂在 App.processGroups 下（曾误写 App.releaseSync
+                    // 导致恒为假、hold 计数自首次回放起永久泄漏：观察者驱动的同步全部失效，
+                    // 工具结果到达不再触发折叠，只能等下次显式同步（新工具调用）才显示）。
+                    if (App.processGroups && App.processGroups.releaseSync)
                         App.processGroups.releaseSync();
                     // 关窗后统一补一次（追赶期只记脏标）
                     if (App.setReplayFastForward)

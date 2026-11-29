@@ -432,17 +432,40 @@ async def list_chat_history_sessions(archive_scope: Literal["active", "archived"
 
     
 @api_chat_router.get('/chat_history/summaries')
-async def list_chat_history_summaries(session_id: Optional[str] = None, archive_scope: Literal["active", "archived", "all"] = "active", with_archive_state: bool = False):
-    """Thin sidebar rows; optional single-session lookup never creates history."""
-    from memory.session_listing import list_session_summaries
+async def list_chat_history_summaries(session_id: Optional[str] = None, archive_scope: Literal["active", "archived", "all"] = "active", with_archive_state: bool = False, limit: Optional[int] = None, offset: int = 0):
+    """Thin sidebar rows; optional single-session lookup never creates history.
+
+    limit/offset 可选分页：都不传时保持历史响应形状（数组，或 with_archive_state
+    时的 {sessions, archived_ids}）；传了任一分页参数则返回
+    {sessions, total, limit, offset}（with_archive_state 时追加 archived_ids）。
+    """
+    from memory.session_listing import list_session_summaries, list_session_summaries_page
+    if offset is None:
+        offset = 0
+    if not isinstance(offset, int) or offset < 0:
+        raise HTTPException(status_code=400, detail="offset 必须为非负整数")
+    if limit is not None and (not isinstance(limit, int) or limit < 1):
+        raise HTTPException(status_code=400, detail="limit 必须为正整数")
+    paged = limit is not None or offset > 0
     try:
         if with_archive_state:
             def sidebar_snapshot():
                 from memory.session_archives import snapshot
                 archives = snapshot()
+                if paged:
+                    page, total = list_session_summaries_page(
+                        session_id, archive_scope, archive_entries=archives, limit=limit, offset=offset)
+                    return {"sessions": page, "total": total, "limit": limit, "offset": offset,
+                            "archived_ids": list(archives)}
                 rows = list_session_summaries(session_id, archive_scope, archive_entries=archives)
                 return {"sessions": rows, "archived_ids": list(archives)}
             return await asyncio.to_thread(sidebar_snapshot)
+        if paged:
+            def fetch_page():
+                return list_session_summaries_page(
+                    session_id, archive_scope, limit=limit, offset=offset)
+            page, total = await asyncio.to_thread(fetch_page)
+            return {"sessions": page, "total": total, "limit": limit, "offset": offset}
         if archive_scope == "active":
             return await asyncio.to_thread(list_session_summaries, session_id)
         return await asyncio.to_thread(list_session_summaries, session_id, archive_scope)
@@ -714,9 +737,10 @@ class SessionGroupCreateRequest(BaseModel):
 
 
 class SessionGroupUpdateRequest(BaseModel):
-    """更新会话分组（重命名 / 折叠状态）的请求体；None 字段表示不修改。"""
+    """更新会话分组（重命名 / 折叠状态 / 隐藏状态）的请求体；None 字段表示不修改。"""
     name: Optional[str] = None
     collapsed: Optional[bool] = None
+    hidden: Optional[bool] = None
 
 
 class SessionGroupAssignRequest(BaseModel):
@@ -758,12 +782,13 @@ async def create_chat_session_group(payload: SessionGroupCreateRequest):
 
 @api_chat_router.put("/chat_history/groups/{group_id}")
 async def update_chat_session_group(group_id: str, payload: SessionGroupUpdateRequest):
-    """重命名分组 / 更新折叠状态。"""
+    """重命名分组 / 更新折叠状态 / 更新隐藏状态。"""
     try:
         group = update_session_group(
             group_id,
             name=payload.name,
             collapsed=payload.collapsed,
+            hidden=payload.hidden,
         )
         return JSONResponse(content={"state": "succeed", "group": group})
     except ValueError as e:
