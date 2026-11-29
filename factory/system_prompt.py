@@ -269,9 +269,10 @@ def build_sys_prompt(
         "输出出现替换字符或乱码时，用 encoding 指定编码重读。"
     )
     if include_user_progress_note:
+        # 进度同步行为句：只保留行为+目的；机制（只保留最近一次思考）由回传长度
+        # 注记精确说明（含 N 字符语义），不在此复述模糊版。
         tool_note += (
-            "任务过程中，你的思考过程只保留最近一次，过程中的重要内容需要实时告诉用户，"
-            "这也是为了后续任务的连贯性。"
+            "任务过程中，重要内容需要实时告诉用户，这也是为了后续任务的连贯性。"
         )
     notes = [tool_note, tool_choice_note, timeout_note]
     if media_note is not None:

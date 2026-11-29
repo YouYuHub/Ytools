@@ -174,8 +174,10 @@ class ConditionalNoteTests(unittest.TestCase):
     def test_sys_prompt_base_lines(self):
         prompt = sp.build_sys_prompt()
         self.assertIn("工具返回 [] 表示空值而不是失败", prompt)
-        self.assertIn("思考过程只保留最近一次", prompt)
         self.assertIn("重要内容需要实时告诉用户", prompt)
+        # 机制分句只在回传长度注记里精确说明，行为句不复述模糊版
+        self.assertNotIn("你的思考过程只保留最近一次", prompt)
+        self.assertIn("只有最近一次的思考会保留", prompt)
 
     def test_reasoning_history_stripping_always_mentioned(self):
         # 历史思考剥离是无条件机制：默认全量(-1)与截断(正数)配置下都要说明
