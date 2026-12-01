@@ -49,3 +49,16 @@ test('其他过程与正文的现有时间规则保持有效', t => {
   assert.equal(body.node.getAttribute('title'), null);
   assert.equal(body.node.querySelector('.stage-hover-time'), null);
 });
+
+test('子任务头与工具块同口径：仅 title、无右侧标签，经重绘回调拼装', t => {
+  const h = setup(t), agent = h.stage('agent-block', 'agent-head');
+  agent.head.insertAdjacentHTML('beforeend', '<time class="stage-hover-time">旧标签</time>');
+  let repainted = 0;
+  agent.node._agentRepaintHead = () => { repainted++; agent.head.title = '基础说明\n' + agent.node.dataset.stageTime; };
+  h.set(agent.node, '10-24 00:42:12');
+  assert.equal(repainted, 1);
+  assert.equal(agent.head.querySelector('.stage-hover-time'), null);
+  assert.equal(agent.head.title, '基础说明\n10-24 00:42:12');
+  h.set(agent.node, '10-24 00:43:00');
+  assert.equal(agent.head.title, '基础说明\n10-24 00:43:00');
+});

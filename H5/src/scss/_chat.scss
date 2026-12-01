@@ -667,10 +667,25 @@ html[data-theme="dark"] .msg .msg-bubble:not(.msg-edit-bubble) {
   padding: 7px 12px;
   background: var(--bg-code);
   cursor: pointer;
-  &::before { content: "›"; color: var(--text-tertiary); }
+  list-style: none;
+  &::-webkit-details-marker { display: none; }
   &:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 }
-.diff-file[open] > .diff-file-head::before { content: "⌄"; }
+// 折叠指示：与全应用统一的 SVG chevron（替代 ::before 文本字形 ›/⌄，
+// 文本字形墨水在行盒内偏心、开关两态还会轻微移位）；固定方盒 + flex
+// 居中保证严格居中，展开时旋转 90°（process-group/session-group 同口径）。
+.diff-file-head .diff-chevron,
+.round-diff-inline-head .diff-chevron {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+  transition: transform 0.15s ease;
+}
+.diff-file[open] > .diff-file-head .diff-chevron,
+.round-diff-inline[open] > .round-diff-inline-head .diff-chevron {
+  transform: rotate(90deg);
+}
 .diff-file-path { min-width: 0; flex: 1; overflow-wrap: anywhere; font-size: 12px; }
 .diff-file-head > :not(.diff-file-path) { flex-shrink: 0; }
 .diff-view {
@@ -798,10 +813,8 @@ html[data-theme="dark"] .msg .msg-bubble:not(.msg-edit-bubble) {
   cursor: pointer;
   list-style: none;
   &::-webkit-details-marker { display: none; }
-  &::before { content: "›"; color: var(--text-tertiary); }
   &:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 }
-.round-diff-inline[open] > .round-diff-inline-head::before { content: "⌄"; }
 .round-diff-inline-title {
   font-size: 12px;
   font-weight: 600;
@@ -1074,19 +1087,74 @@ html[data-theme="dark"] {
   word-break: normal;
 }
 
-// 每轮分区
-.agent-round {
-  margin: 6px 0 10px;
+// 执行过程总折叠（包住全部轮次；最终回复区在其之外）
+.agent-rounds {
+  margin: 6px 0 4px;
 
-  .agent-round-label {
-    font-size: 12px;
-    color: var(--text-tertiary);
+  .agent-rounds-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 2px 0;
     margin: 4px 0;
+    background: none;
+    border: 0;
+    cursor: pointer;
+    text-align: left;
+    color: inherit;
+    font: inherit;
+
+    &:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+      border-radius: var(--radius-sm);
+    }
   }
 
-  .agent-round-divider {
-    border-top: 1px dashed var(--border);
-    margin: 8px 0;
+  .agent-rounds-chevron {
+    display: inline-flex;
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    color: var(--text-tertiary);
+
+    .icon {
+      width: 14px;
+      height: 14px;
+      transition: transform 0.15s ease;
+    }
+  }
+
+  &.open > .agent-rounds-head .agent-rounds-chevron .icon {
+    transform: rotate(90deg);
+  }
+
+  .agent-rounds-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .agent-rounds-counts {
+    font-size: 12px;
+    color: var(--text-tertiary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+
+    &:empty {
+      display: none;
+    }
+  }
+
+  .agent-rounds-body {
+    display: none;
+  }
+
+  &.open > .agent-rounds-body {
+    display: block;
   }
 }
 
@@ -1095,6 +1163,11 @@ html[data-theme="dark"] {
   line-height: 1.6;
   color: var(--text);
   word-break: break-word;
+
+  // 平铺流中与思考/工具/过程组之间的纵向间距（与主区正文段间距同观感）
+  .agent-rounds-body > & {
+    margin: 6px 0;
+  }
 
   &.is-empty {
     display: none;
@@ -1235,12 +1308,13 @@ html[data-theme="dark"] {
   visibility: hidden;
   pointer-events: none;
 }
-:is(.think-toggle, .tool-block-head, .agent-head, .compaction-head):is(:hover, :focus-visible) > .stage-hover-time {
+:is(.think-toggle, .tool-block-head, .compaction-head):is(:hover, :focus-visible) > .stage-hover-time {
   opacity: 1;
   visibility: visible;
 }
 @media (hover: none) {
-  :is(.think-block, .tool-block, .agent-block, .compaction-bar).open > :is(.think-toggle, .tool-block-header, .agent-header, .compaction-head) .stage-hover-time,
+  // 子任务头已与工具块同口径（仅 title 提示、无右侧标签），此处不再列 .agent-block
+  :is(.think-block, .tool-block, .compaction-bar).open > :is(.think-toggle, .tool-block-header, .compaction-head) .stage-hover-time,
   .think-block.open > .think-toggle > .stage-hover-time,
   .compaction-bar.is-open > .compaction-head > .stage-hover-time {
     opacity: 1;
@@ -3003,6 +3077,18 @@ html[data-theme="dark"] {
   .md-svg-code .md-svg-pre code {
     white-space: pre;
   }
+}
+
+// Mermaid 节点/边标签不断行保护（所有图型）：标签盒按 wrappingWidth(120px)
+// 定宽后只认 break-spaces 换行，超长不可断串（URL/标识符/路径）横向溢出
+// foreignObject 被裁掉；anywhere 允许在盒宽内任意位置断行。用 .nodeLabel /
+// .edgeLabel 类选择器而非控件作用域：mermaid 度量用的临时节点挂在 body 下
+// （无控件祖先），必须全局命中才能让度量与最终渲染一致（否则盒高按单行算、
+// 内容多行会被纵向裁掉）。测量态是内联 nowrap（优先级高于此规则），
+// 已正常换行的内容不受影响。
+.nodeLabel,
+.edgeLabel {
+  overflow-wrap: anywhere;
 }
 
 // ---------- 数据图表控件（```chart） ----------

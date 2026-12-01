@@ -275,3 +275,13 @@ test('拖拽平移：is-fit-width 块 100% 缩放启用，普通块 100% 不拦�
   assert.equal(plainView.classList.contains('is-panning'), false);
   dom.window.close();
 });
+
+test('mermaid 标签不断行保护：构建产物含 .nodeLabel/.edgeLabel anywhere 规则', () => {
+  // 超长不可断串（URL/标识符/路径）会横向溢出 foreignObject 被裁掉；
+  // anywhere 允许在盒宽内任意位置断行。规则必须全局命中（含 body 下的
+  // mermaid 度量临时节点），故断言编译后 main.css 而非作用域选择器。
+  const css = fs.readFileSync(path.join(__dirname, '..', 'css', 'main.css'), 'utf8');
+  const rule = css.match(/\.nodeLabel,\s*\.edgeLabel\s*\{[^}]*\}/);
+  assert.ok(rule, 'main.css 应包含 .nodeLabel/.edgeLabel 规则');
+  assert.match(rule[0], /overflow-wrap:\s*anywhere/, '规则须含 overflow-wrap: anywhere');
+});

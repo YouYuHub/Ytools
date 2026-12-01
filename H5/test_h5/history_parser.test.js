@@ -730,6 +730,32 @@ test("parseHistory: 子任务冲突/压缩提示和工具差异在刷新回放�
   assert.deepEqual(block.entries[2].file_diff, diff);
 });
 
+test("parseHistory: 子任务执行模型保留（start 初值 + 最新 model_call 覆盖）", () => {
+  const base = { event: "sub_agent", agent_id: "agent_m", parent_tool_call_id: "parent" };
+  const events = [
+    { ...base, phase: "start", task: "查资料", model: "p1/m1" },
+    { ...base, phase: "model_call", seq: 1, content: "r1", model: "p1/m1" },
+    { ...base, phase: "model_call", seq: 2, content: "r2", model: "p1/m2" },
+    { ...base, phase: "done", status: "done", final_reply: "完成" },
+  ];
+  const block = historyParser.parseHistory(fakeRound(events)).records.find(record => record.kind === "agentBlock");
+  assert.equal(block.model, "p1/m2");
+  assert.equal(block.entries[0].model, "p1/m1");
+  assert.equal(block.entries[1].model, "p1/m2");
+});
+
+test("parseHistory: 老数据缺 model 字段时保持未知（undefined）", () => {
+  const base = { event: "sub_agent", agent_id: "agent_o", parent_tool_call_id: "parent" };
+  const events = [
+    { ...base, phase: "start", task: "查资料" },
+    { ...base, phase: "model_call", seq: 1, content: "r1" },
+    { ...base, phase: "done", status: "done", final_reply: "完成" },
+  ];
+  const block = historyParser.parseHistory(fakeRound(events)).records.find(record => record.kind === "agentBlock");
+  assert.equal(block.model, undefined);
+  assert.equal(block.entries[0].model, undefined);
+});
+
 function subAgentEvents() {
   return [
     { timestamp: "2026-08-08 18:00:01", role: "user", content: "并发查两件事" },

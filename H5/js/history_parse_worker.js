@@ -1,5 +1,5 @@
 /* 大历史解析移出 UI 线程。与主页面共用同一份解析逻辑。 */
-importScripts("history_parser.js?v=1b04a2f0985a");
+importScripts("history_parser.js?v=e8aeed57e844");
 
 self.onmessage = function (event) {
   try {

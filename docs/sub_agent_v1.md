@@ -344,6 +344,7 @@ class SubAgentRunner:
  "todo":[{"id":"1","content":"...","status":"pending"}],      // 预置计划，可缺省（会注入子模型上下文，见 §10.1）
  "tools":["read_file","search_files"],                        // 实际注入的工具名列表
  "rounds_limit":40, "timeout_seconds":900, "queued":false,
+ "model":"p1/m1",  // 执行模型展示名（provider/model_name）；null=与父级相同；老数据缺字段=未知
  "timestamp":"YYYY-MM-DD HH:MM:SS"}
 
 // —— model_call（每轮模型调用收尾时整条落盘；delta 帧不落盘）——
@@ -352,6 +353,7 @@ class SubAgentRunner:
  "reasoning_content":"<子智能体本轮思考全文>",
  "content":"<子智能体本轮正文>",
  "tool_calls":[{"id":"...","type":"function","function":{"name":"...","arguments":"{}"}}],
+ "model":"p1/m1",  // 本轮实际模型（每轮实时解析，中途切换可感知）
  "timestamp":"..."}
 
 // —— tool_start（工具开始执行；字段名为 function_name）——
@@ -451,6 +453,9 @@ class SubAgentRunner:
   └ ↳ 最终回复已返回父智能体（引用条）────────────────────┘
   ```
 - done 后折叠为摘要条（状态 + 轮次 + tokens + 耗时），点击展开全量轨迹；子正文**不渲染媒体标签/图表代码块**（子提示词已禁止，前端仍按普通文本兜底）。
+- 块内布局与主区统一：思考/正文/工具按时间平铺，连续思考/工具由 processGroups 收进「处理过程」组（默认折叠，与主区同组件/同样式），正文打断分组、始终可见；轮次只做数据归位与统计（执行过程头显示 N 轮 · M 次工具调用），无轮次分区 DOM。空思考/空正文节点在权威数据到达时剪枝（避免污染分组计数）；块内分组走 `syncStages`（不带 roundFold——agent 容器无轮锚点，全量 sync 会把主区折叠当过期解散）。
+- 全部过程另有「执行过程 · N 轮 · M次工具调用」总折叠（默认展开，最终回复区在其之外始终可见；收起后记忆）。
+- 子任务头 hover 与工具块同口径（仅原生 title 提示，无右侧时间标签），内容=轮次上限/超时说明 + 子任务模型 + 时间戳；模型取最新 model_call 携带值（中途切换可感知），null 显示「与父级相同」，老数据缺字段时不显示模型行。
 - 视觉与父级消息区分（左侧缩进 + 边框 + 图标），明确"这是子智能体产出"。
 - **历史回放**：`history_parser.js` 将 `chat_round.events` 中同 `agent_id` 的条目聚合为同构块；孤儿块（有 start 无 done，status 落 done 缺失 = 崩溃/打断）渲染为"已中断"态。
 - 测试归入 `H5/test_h5/`（node --test）：子事件解析聚合、并发 id 区分、孤儿块渲染。

@@ -53,9 +53,12 @@
   // 行文本 → Prism 高亮 HTML（未高亮时返回 null，调用方回退 textContent）。
   // 与官方 highlight() 同链路：tokenize 后必须先 util.encode 转义再 stringify
   //（Token.stringify 自身不转义字符串内容，漏 encode 会把 <script> 裸注入）。
+  // 超长单行（压缩产物）跳过高亮：Prism 正则在万字符行上可能灾难回溯卡死主线程。
+  const DIFF_HIGHLIGHT_MAX_LINE = 2000;
   function highlightDiffLine(text: string, lang: string): string | null {
     const PrismNs = (window as unknown as { Prism?: any }).Prism;
     if (!PrismNs || !PrismNs.languages || !PrismNs.languages[lang]) return null;
+    if (text.length > DIFF_HIGHLIGHT_MAX_LINE) return null;
     try {
       const encoded = PrismNs.util.encode(PrismNs.tokenize(text, PrismNs.languages[lang]));
       return PrismNs.Token.stringify(encoded, lang);   // 输出已 HTML 转义
@@ -73,6 +76,7 @@
         const section = el("details", "diff-file");
         if (file.key != null) section.dataset.key = String(file.key);
         const head = el("summary", "diff-file-head");
+        head.innerHTML = '<svg class="icon diff-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>';
         const action = ({ add: "新建", update: "修改", delete: "删除" } as Record<string, string>)[file.action] || "变更";
         head.appendChild(el("span", "diff-file-path", file.display_path || file.path || "文件"));
         head.appendChild(el("span", "diff-title", action));

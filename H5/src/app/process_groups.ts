@@ -49,9 +49,15 @@
     }
     const head = node.querySelector(heads);
     if (!head) { node.title = label; return; }
-    // 工具只保留标题的原生悬停提示，避免右侧标签与提示重复显示。
-    if (node.matches(".tool-block")) {
+    // 工具/子任务只保留标题的原生悬停提示，避免右侧标签与提示重复显示。
+    // 子任务头由块内 paintHeadTitle 统一拼装（基础说明+模型+时间戳），此处
+    // 经 _agentRepaintHead 回调重绘，与事件/时间戳到达顺序无关。
+    if (node.matches(".tool-block, .agent-block")) {
       head.querySelectorAll(".stage-hover-time").forEach((time: any) => time.remove());
+      if (node.matches(".agent-block") && typeof (node as any)._agentRepaintHead === "function") {
+        (node as any)._agentRepaintHead();
+        return;
+      }
     } else {
       let time = head.querySelector(".stage-hover-time");
       if (!time) {
@@ -258,6 +264,12 @@
     // 小折叠先定型，大折叠随后按最终子节点同步（同容器幂等，可重入）
     if (App.roundFold) App.roundFold.sync(container);
   }
+  /** 仅同步过程分组（不带轮级大折叠）：供子任务块内平铺流使用。
+   * roundFold.sync 按 .msg-user/.msg 收集轮次，在无轮容器上会把主区折叠
+   * 当过期解散（pruneStale），因此 agent 容器绝不能走 sync() 全量口。 */
+  function syncStages(container: any): void {
+    if (container && container.children) controller(container).sync();
+  }
   function reveal(node: any): void {
     if (App.roundFold) App.roundFold.reveal(node);
     for (let current = node; current; current = current.parentElement) {
@@ -338,7 +350,7 @@
   function groupOf(record: any): any {
     return recordGroups.get(record) || null;
   }
-  App.processGroups = { sync, reveal, setTimestamp, estimateHeights, indexRecords, tagRecord, windowBounds, groupOf,
+  App.processGroups = { sync, syncStages, reveal, setTimestamp, estimateHeights, indexRecords, tagRecord, windowBounds, groupOf,
     revision: function () { return choiceRevision; },
     holdSync: function () { groupSyncHoldCount++; },
     releaseSync: function () { groupSyncHoldCount = Math.max(0, groupSyncHoldCount - 1); } };

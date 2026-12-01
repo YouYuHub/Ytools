@@ -235,18 +235,26 @@ def _diff_stats(old_text: str, new_text: str, display: str) -> dict[str, Any]:
     parts: list[str] = []
     added = removed = 0
     truncated = False
+    diff_chars = 0  # 增量累计：禁止在循环内 sum(parts)（O(L²)，长 diff 会卡分钟级）
     for index, line in enumerate(diff_gen):
         if index < 2:
-            parts.append(line.rstrip("\r\n"))
+            rendered = line.rstrip("\r\n")
+            parts.append(rendered)
+            diff_chars += len(rendered) + 1
             continue
         if line.startswith("+"):
             added += 1
         elif line.startswith("-"):
             removed += 1
-        parts.append(line.rstrip("\r\n"))
-        if sum(len(part) + 1 for part in parts) > _FILE_HISTORY_MAX_DIFF_CHARS:
+        # 计数走完全部行（截断只影响文本）：+N/-M 反映完整 diff，不再少计
+        if truncated:
+            continue
+        rendered = line.rstrip("\r\n")
+        if diff_chars + len(rendered) + 1 > _FILE_HISTORY_MAX_DIFF_CHARS:
             truncated = True
-            break
+            continue
+        parts.append(rendered)
+        diff_chars += len(rendered) + 1
     if not parts:
         return {
             "diff": "", "lines_added": 0, "lines_removed": 0,
@@ -380,6 +388,129 @@ def _refresh_index(meta: dict[str, Any]) -> None:
         "last_role": (meta.get("versions") or [{}])[-1].get("role", ""),
     }
     _atomic_write_json(_index_path(meta), index)
+    _refresh_rounds(meta)
+
+
+_ROUNDS_FILENAME = "rounds.json"
+
+
+def _rounds_path(session_id: str) -> Path:
+    return _root_dir(session_id) / _ROUNDS_FILENAME
+
+
+def _file_round_touches(meta: dict[str, Any]) -> dict[str, int]:
+    """单文件每轮触碰次数（与 rounds_touched 同口径：非 baseline 且 round>=1）。"""
+    touches: dict[str, int] = {}
+    for item in meta.get("versions") or []:
+        if item.get("role") == "baseline":
+            continue
+        round_no = _round_of(item)
+        if round_no < 1:
+            continue
+        key = str(round_no)
+        touches[key] = touches.get(key, 0) + 1
+    return touches
+
+
+def _rebuild_rounds(session_id: str) -> dict[str, Any]:
+    """全量重建轮次索引并落盘（调用方须持有会话锁）。
+
+    老会话首次读写时转换一次；根目录不存在（无文件历史）时只返回内存
+    空索引，不建空目录（与 list_files 重建守卫同口径）。
+    """
+    by_key: dict[str, dict[str, int]] = {}
+    for key, meta in _iter_metas(session_id):
+        touches = _file_round_touches(meta)
+        if touches:
+            by_key[key] = touches
+    data = {"complete": True, "by_key": by_key}
+    if _root_dir(session_id).exists():
+        _atomic_write_json(_rounds_path(session_id), data)
+    return data
+
+
+def _refresh_rounds(meta: dict[str, Any]) -> None:
+    """增量维护轮次索引（随 _save_meta 调用；缺失/不完整时全量重建）。"""
+    sid = meta["session_id"]
+    try:
+        data = _read_json(_rounds_path(sid))
+    except OSError:
+        data = None
+    if not isinstance(data, dict) or not data.get("complete"):
+        _rebuild_rounds(sid)  # meta 刚落盘，重建已包含本文件
+        return
+    by_key = data.get("by_key")
+    if not isinstance(by_key, dict):
+        by_key = data["by_key"] = {}
+    touches = _file_round_touches(meta)
+    if touches:
+        by_key[meta["key"]] = touches
+    else:
+        by_key.pop(meta["key"], None)
+    _atomic_write_json(_rounds_path(sid), data)
+
+
+def _purge_rounds_key(session_id: str, key: str) -> None:
+    """从轮次索引移除单个文件（删除/清理留档时调用，与 index.json 同步）。"""
+    try:
+        data = _read_json(_rounds_path(session_id))
+    except OSError:
+        return
+    if not isinstance(data, dict):
+        return
+    by_key = data.get("by_key")
+    if isinstance(by_key, dict) and key in by_key:
+        by_key.pop(key)
+        _atomic_write_json(_rounds_path(session_id), data)
+
+
+def _rounds_index(session_id: str) -> dict[str, Any] | None:
+    """读轮次索引 by_key；缺失/不完整/损坏返回 None（调用方回退全量扫描）。"""
+    try:
+        data = _read_json(_rounds_path(session_id))
+    except OSError:
+        return None
+    if not isinstance(data, dict) or not data.get("complete"):
+        return None
+    by_key = data.get("by_key")
+    return by_key if isinstance(by_key, dict) else None
+
+
+# 轮次 diff 结果缓存（单 worker 进程内有效）：key=(会话根目录, 轮次)。
+# 命中条件 = 本轮触碰数一致 + 触碰文件 meta 最大 mtime 一致。mtime 是跨进程
+# 真相：任何写入（版本追加/删除/导入覆盖/手动改盘）都会刷新对应 meta 的
+# mtime；纯 disk_stat 触碰虽刷新 mtime 但不改变版本内容，至多误失配重算
+# （安全方向）。key 含根目录：不同数据目录永不串扰（含单测 tmp 隔离）。
+_ROUND_DIFF_CACHE_MAX = 30
+_round_diff_cache: dict[tuple[str, int], dict[str, Any]] = {}
+_round_diff_cache_lock = __import__("threading").Lock()
+
+
+def _round_metas_fingerprint(root: Path, keys: list[str]) -> int:
+    """触碰文件 meta 的最大 mtime_ns（缺失文件按 -1 计入，删链即失配）。"""
+    best = -1
+    for key in keys:
+        try:
+            best = max(best, (root / key / "meta.json").stat().st_mtime_ns)
+        except OSError:
+            return -1
+    return best
+
+
+def _round_diff_cached(root: Path, wanted: int, changes: int, fingerprint: int) -> dict[str, Any] | None:
+    with _round_diff_cache_lock:
+        entry = _round_diff_cache.get((str(root), wanted))
+        if entry is not None and entry.get("changes") == changes and entry.get("fingerprint") == fingerprint:
+            return entry.get("result")
+        return None
+
+
+def _round_diff_store(root: Path, wanted: int, changes: int, fingerprint: int, result: dict[str, Any]) -> None:
+    with _round_diff_cache_lock:
+        _round_diff_cache.pop((str(root), wanted), None)
+        while len(_round_diff_cache) >= _ROUND_DIFF_CACHE_MAX:
+            _round_diff_cache.pop(next(iter(_round_diff_cache)))
+        _round_diff_cache[(str(root), wanted)] = {"changes": changes, "fingerprint": fingerprint, "result": result}
 
 
 def list_files(session_id: str, hide_clean: bool = False) -> list[dict[str, Any]]:
@@ -1100,29 +1231,33 @@ def _resync_external_changes_inner(
 
 
 def rounds_touched(session_id: str) -> dict[str, Any]:
-    """各轮次文件触碰摘要（轮次改动按钮显隐用）：只读 meta，不读正文。
+    """各轮次文件触碰摘要（轮次改动按钮显隐用）：读轮次索引，不读版本正文。
 
     只统计 role 非 baseline 且 round>=1 的版本（基线只代表起点快照，
-    不代表一次改动；round=0 为未知兜底，不归因到任何轮）。
+    不代表一次改动；round=0 为未知兜底，不归因到任何轮）。无索引老会话
+    首次读取时重建索引（与增量路径同口径）。
     """
     from security.authorization import is_session_registered
     if is_session_registered(session_id) is False:
         return {"rounds": []}
     touched: dict[int, dict[str, Any]] = {}
     with _session_lock(session_id):
-        for key, meta in _iter_metas(session_id):
-            seen: set[int] = set()
-            for item in meta.get("versions") or []:
-                if item.get("role") == "baseline":
+        by_key = _rounds_index(session_id)
+        if by_key is None:
+            by_key = _rebuild_rounds(session_id).get("by_key") or {}
+        for _key, touches in by_key.items():
+            if not isinstance(touches, dict):
+                continue
+            for rkey, count in touches.items():
+                try:
+                    round_no, num = int(rkey), int(count)  # type: ignore[arg-type]
+                except (TypeError, ValueError):
                     continue
-                round_no = _round_of(item)
-                if round_no < 1:
+                if round_no < 1 or num <= 0:
                     continue
                 entry = touched.setdefault(round_no, {"round": round_no, "files": 0, "changes": 0})
-                entry["changes"] += 1
-                if round_no not in seen:
-                    seen.add(round_no)
-                    entry["files"] += 1
+                entry["changes"] += num
+                entry["files"] += 1
     rounds = sorted(touched.values(), key=lambda item: item["round"])
     return {"rounds": rounds}
 
@@ -1134,6 +1269,10 @@ def round_diff(session_id: str, round_number: int) -> dict[str, Any]:
     即本轮新建）；终点 = round==N 的最新非基线版本。一轮内多次修改只呈现
     净效果；净无变化的文件保留条目（diff_skipped=unchanged，前端显示
     “内容无变化”），与 rounds_touched 的计数口径一致。
+
+    性能：轮次索引定位本轮文件（只读触碰过的 meta，不扫全会话）；
+    同（根目录，轮次，触碰数，meta 最大 mtime）命中内存缓存直接返回
+    （重复展开/多窗口秒开；任何写入/导入/删链都会失配重算）。
     """
     try:
         wanted = int(round_number)
@@ -1145,50 +1284,104 @@ def round_diff(session_id: str, round_number: int) -> dict[str, Any]:
     if is_session_registered(session_id) is False:
         return {"round": wanted, "files": [],
                 "stats": {"files": 0, "added": 0, "removed": 0}}
-    files: list[dict[str, Any]] = []
     with _session_lock(session_id):
-        for key, meta in _iter_metas(session_id):
-            versions = meta.get("versions") or []
-            in_round = [item for item in versions
-                        if _round_of(item) == wanted and item.get("role") != "baseline"]
-            if not in_round:
+        by_key = _rounds_index(session_id)
+        if by_key is None:
+            by_key = _rebuild_rounds(session_id).get("by_key") or {}
+        root = _root_dir(session_id)
+        keys = _round_keys_safe(by_key, wanted)
+        changes = sum(
+            _round_key_changes(by_key, key, wanted) for key in keys
+        )
+        fingerprint = _round_metas_fingerprint(root, keys)
+        cached = _round_diff_cached(root, wanted, changes, fingerprint)
+        if cached is not None:
+            return cached
+        files: list[dict[str, Any]] = []
+        for key in keys:
+            meta = _load_meta(session_id, key)
+            if meta is None:
                 continue
-            before = [item for item in versions
-                      if _round_of(item) < wanted or item.get("v") == 0]
-            # v0 恒为 gen0 基线（首触前快照）：其 round 记的是首触轮次，
-            # 但它是首触轮的正确起点，故恒纳入候选（排首位，只在无其他
-            # 候选时被选中，不影响后续轮次）。
-            start_v = before[-1] if before else None
-            end_v = in_round[-1]
-            display = meta.get("display_path") or key
-            try:
-                old_text = _read_version(meta, start_v) if start_v is not None else ""
-                new_text = _read_version(meta, end_v)
-            except (OSError, ValueError):
-                continue
-            info = _diff_stats(old_text, new_text, display)
-            old_exists = bool(start_v.get("exists", old_text != "")) if start_v is not None else False
-            new_exists = bool(end_v.get("exists", new_text != ""))
-            if not old_exists and new_exists:
-                action = "add"
-            elif old_exists and not new_exists:
-                action = "delete"
-            else:
-                action = "update"
-            files.append({
-                "key": key,
-                "display_path": display,
-                "path": meta.get("path", display),
-                "action": action,
-                "from_v": start_v["v"] if start_v is not None else None,
-                "to_v": end_v["v"],
-                "versions": [item["v"] for item in in_round],
-                "diff": info["diff"],
-                "lines_added": info["lines_added"],
-                "lines_removed": info["lines_removed"],
-                "diff_truncated": info["diff_truncated"],
-                "diff_skipped": info["diff_skipped"],
-            })
+            entry = _round_file_diff(meta, key, wanted)
+            if entry is not None:
+                files.append(entry)
+        result = _round_diff_result(wanted, files)
+        _round_diff_store(root, wanted, changes, fingerprint, result)
+        return result
+
+
+def _round_keys_safe(by_key: dict[str, Any], wanted: int) -> list[str]:
+    """索引中本轮触碰过的文件 key（脏条目跳过，不抛错）。"""
+    keys: list[str] = []
+    want = str(wanted)
+    for key, touches in by_key.items():
+        if not isinstance(touches, dict):
+            continue
+        try:
+            if int(touches.get(want, 0) or 0) > 0:
+                keys.append(key)
+        except (TypeError, ValueError):
+            continue
+    return sorted(keys)
+
+
+def _round_key_changes(by_key: dict[str, Any], key: str, wanted: int) -> int:
+    """索引中某文件本轮触碰次数（脏数据按 0 计）。"""
+    touches = by_key.get(key)
+    if not isinstance(touches, dict):
+        return 0
+    try:
+        return max(0, int(touches.get(str(wanted), 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _round_file_diff(meta: dict[str, Any], key: str, wanted: int) -> dict[str, Any] | None:
+    """单个文件本轮净 diff 条目；本轮未触碰/快照缺失返回 None（调用方跳过）。"""
+    versions = meta.get("versions") or []
+    in_round = [item for item in versions
+                if _round_of(item) == wanted and item.get("role") != "baseline"]
+    if not in_round:
+        return None
+    before = [item for item in versions
+              if _round_of(item) < wanted or item.get("v") == 0]
+    # v0 恒为 gen0 基线（首触前快照）：其 round 记的是首触轮次，
+    # 但它是首触轮的正确起点，故恒纳入候选（排首位，只在无其他
+    # 候选时被选中，不影响后续轮次）。
+    start_v = before[-1] if before else None
+    end_v = in_round[-1]
+    display = meta.get("display_path") or key
+    try:
+        old_text = _read_version(meta, start_v) if start_v is not None else ""
+        new_text = _read_version(meta, end_v)
+    except (OSError, ValueError):
+        return None
+    info = _diff_stats(old_text, new_text, display)
+    old_exists = bool(start_v.get("exists", old_text != "")) if start_v is not None else False
+    new_exists = bool(end_v.get("exists", new_text != ""))
+    if not old_exists and new_exists:
+        action = "add"
+    elif old_exists and not new_exists:
+        action = "delete"
+    else:
+        action = "update"
+    return {
+        "key": key,
+        "display_path": display,
+        "path": meta.get("path", display),
+        "action": action,
+        "from_v": start_v["v"] if start_v is not None else None,
+        "to_v": end_v["v"],
+        "versions": [item["v"] for item in in_round],
+        "diff": info["diff"],
+        "lines_added": info["lines_added"],
+        "lines_removed": info["lines_removed"],
+        "diff_truncated": info["diff_truncated"],
+        "diff_skipped": info["diff_skipped"],
+    }
+
+
+def _round_diff_result(wanted: int, files: list[dict[str, Any]]) -> dict[str, Any]:
     files.sort(key=lambda item: item["display_path"])
     return {
         "round": wanted,
@@ -1652,6 +1845,7 @@ def delete_file_history(session_id: str, key: str) -> bool:
         if isinstance(index, dict) and key in index:
             index.pop(key)
             _atomic_write_json(root / "index.json", index)
+        _purge_rounds_key(session_id, key)
         return removed
 
 
@@ -1680,6 +1874,7 @@ def cleanup_file_histories(
             if isinstance(index, dict) and key in index:
                 index.pop(key)
                 _atomic_write_json(root / "index.json", index)
+            _purge_rounds_key(session_id, key)
             removed.append({"key": key, "path": item.get("path", "")})
         return {"removed_count": len(removed), "removed": removed}
 

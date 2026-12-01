@@ -1327,5 +1327,57 @@ class SubAgentModelConfigTests(unittest.TestCase):
         self.assertIn("超过模型窗口", result.final_reply)
 
 
+class SubAgentModelLabelTests(unittest.TestCase):
+    """start/model_call 事件携带执行模型展示名（子任务头 hover 显示用）。"""
+
+    def test_describe_returns_provider_slash_model_when_configured(self):
+        from factory.agent_runtime import sub_agent as sub_agent_module
+
+        with (
+            mock.patch.object(sub_agent_module, "get_role_selection",
+                              return_value={"ownership_name": "p1", "model_name": "m1"}),
+            mock.patch.object(sub_agent_module, "get_model_config",
+                              return_value={"model": "m1"}),
+            mock.patch.object(sub_agent_module, "supports_model", return_value=True),
+        ):
+            self.assertEqual(sub_agent_module.describe_sub_agent_model(), "p1/m1")
+
+    def test_describe_returns_none_when_inherited_or_invalid(self):
+        from factory.agent_runtime import sub_agent as sub_agent_module
+
+        cases = [
+            ({}, {"model": "m1"}, True),    # 未配置 → 与父级相同
+            ({"ownership_name": "p1"}, {"model": "m1"}, True),  # 缺 model_name
+            ({"ownership_name": "p1", "model_name": "m1"}, None, True),  # 配置已删除
+            ({"ownership_name": "p1", "model_name": "m1"}, {"model": "m1"}, False),  # 协议不支持
+        ]
+        for selection, cfg, supported in cases:
+            with (
+                mock.patch.object(sub_agent_module, "get_role_selection", return_value=selection),
+                mock.patch.object(sub_agent_module, "get_model_config", return_value=cfg),
+                mock.patch.object(sub_agent_module, "supports_model", return_value=supported),
+            ):
+                self.assertIsNone(sub_agent_module.describe_sub_agent_model())
+
+    def test_describe_conservative_none_on_exception(self):
+        from factory.agent_runtime import sub_agent as sub_agent_module
+
+        with mock.patch.object(sub_agent_module, "get_role_selection", side_effect=RuntimeError("boom")):
+            self.assertIsNone(sub_agent_module.describe_sub_agent_model())
+
+    def test_start_event_carries_model_label(self):
+        from factory.agent_runtime import sub_agent as sub_agent_module
+        from factory.agent_runtime.sub_agent import SubAgentRunner
+
+        ctx, emitted, _stop = _make_context()
+        runner = SubAgentRunner(ctx)
+        with mock.patch.object(sub_agent_module, "describe_sub_agent_model", return_value="p1/m1"):
+            asyncio.run(runner._emit_start())
+        self.assertEqual(len(emitted), 1)
+        phase, payload = emitted[0]
+        self.assertEqual(phase, "start")
+        self.assertEqual(payload["model"], "p1/m1")
+
+
 if __name__ == "__main__":
     unittest.main()

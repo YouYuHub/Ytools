@@ -2310,18 +2310,28 @@ html[data-theme=dark] .msg .msg-bubble:not(.msg-edit-bubble) {
   padding: 7px 12px;
   background: var(--bg-code);
   cursor: pointer;
+  list-style: none;
 }
-.diff-file-head::before {
-  content: "›";
-  color: var(--text-tertiary);
+.diff-file-head::-webkit-details-marker {
+  display: none;
 }
 .diff-file-head:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 
-.diff-file[open] > .diff-file-head::before {
-  content: "⌄";
+.diff-file-head .diff-chevron,
+.round-diff-inline-head .diff-chevron {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+  transition: transform 0.15s ease;
+}
+
+.diff-file[open] > .diff-file-head .diff-chevron,
+.round-diff-inline[open] > .round-diff-inline-head .diff-chevron {
+  transform: rotate(90deg);
 }
 
 .diff-file-path {
@@ -2451,17 +2461,9 @@ html[data-theme=dark] .msg .msg-bubble:not(.msg-edit-bubble) {
 .round-diff-inline-head::-webkit-details-marker {
   display: none;
 }
-.round-diff-inline-head::before {
-  content: "›";
-  color: var(--text-tertiary);
-}
 .round-diff-inline-head:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
-}
-
-.round-diff-inline[open] > .round-diff-inline-head::before {
-  content: "⌄";
 }
 
 .round-diff-inline-title {
@@ -2740,17 +2742,64 @@ html[data-theme=dark] .tool-block-diff .diff-num.is-del {
   word-break: normal;
 }
 
-.agent-round {
-  margin: 6px 0 10px;
+.agent-rounds {
+  margin: 6px 0 4px;
 }
-.agent-round .agent-round-label {
+.agent-rounds .agent-rounds-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 0;
+  margin: 4px 0;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+}
+.agent-rounds .agent-rounds-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: var(--radius-sm);
+}
+.agent-rounds .agent-rounds-chevron {
+  display: inline-flex;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+}
+.agent-rounds .agent-rounds-chevron .icon {
+  width: 14px;
+  height: 14px;
+  transition: transform 0.15s ease;
+}
+.agent-rounds.open > .agent-rounds-head .agent-rounds-chevron .icon {
+  transform: rotate(90deg);
+}
+.agent-rounds .agent-rounds-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.agent-rounds .agent-rounds-counts {
   font-size: 12px;
   color: var(--text-tertiary);
-  margin: 4px 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.agent-round .agent-round-divider {
-  border-top: 1px dashed var(--border);
-  margin: 8px 0;
+.agent-rounds .agent-rounds-counts:empty {
+  display: none;
+}
+.agent-rounds .agent-rounds-body {
+  display: none;
+}
+.agent-rounds.open > .agent-rounds-body {
+  display: block;
 }
 
 .agent-content {
@@ -2758,6 +2807,9 @@ html[data-theme=dark] .tool-block-diff .diff-num.is-del {
   line-height: 1.6;
   color: var(--text);
   word-break: break-word;
+}
+.agent-rounds-body > .agent-content {
+  margin: 6px 0;
 }
 .agent-content.is-empty {
   display: none;
@@ -2890,13 +2942,13 @@ html[data-theme=dark] .tool-block-diff .diff-num.is-del {
   pointer-events: none;
 }
 
-:is(.think-toggle, .tool-block-head, .agent-head, .compaction-head):is(:hover, :focus-visible) > .stage-hover-time {
+:is(.think-toggle, .tool-block-head, .compaction-head):is(:hover, :focus-visible) > .stage-hover-time {
   opacity: 1;
   visibility: visible;
 }
 
 @media (hover: none) {
-  :is(.think-block, .tool-block, .agent-block, .compaction-bar).open > :is(.think-toggle, .tool-block-header, .agent-header, .compaction-head) .stage-hover-time,
+  :is(.think-block, .tool-block, .compaction-bar).open > :is(.think-toggle, .tool-block-header, .compaction-head) .stage-hover-time,
   .think-block.open > .think-toggle > .stage-hover-time,
   .compaction-bar.is-open > .compaction-head > .stage-hover-time {
     opacity: 1;
@@ -4356,6 +4408,11 @@ html[data-theme=dark] .tool-block-diff .diff-num.is-del {
 }
 .md-svg-block .md-svg-code .md-svg-pre code {
   white-space: pre;
+}
+
+.nodeLabel,
+.edgeLabel {
+  overflow-wrap: anywhere;
 }
 
 .md-svg-block.md-chart-block .md-svg-view svg {

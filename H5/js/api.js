@@ -8,28 +8,64 @@ const api_url = (typeof location !== "undefined" && /^https?:$/.test(location.pr
 (function (global) {
     const BASE = api_url.replace(/\/$/, "");
     async function request(path, options) {
-        const res = await fetch(BASE + path, options);
-        if (!res.ok) {
-            let detail = res.status + " " + res.statusText;
-            try {
-                const body = await res.json();
-                if (Array.isArray(body.detail)) {
-                    // FastAPI 422 校验错误：detail 是数组，逐条转成可读文本
-                    detail = body.detail.map(function (item) {
-                        const loc = Array.isArray(item.loc) ? item.loc.join(".") : "";
-                        return (loc ? loc + ": " : "") + (item.msg || JSON.stringify(item));
-                    }).join("; ");
-                }
-                else {
-                    detail = body.detail || body.message || JSON.stringify(body);
-                }
+        // 可选超时熔断：options.timeoutMs > 0 时超时中止并抛可读错误。
+        // 背景：后端重启窗口期的半开连接会让 fetch 既不成功也不失败（等 OS
+        // TCP 超时，分钟级），调用方的单飞守卫（loadInflight/inflight）因此
+        // 永远不释放，页面卡死在“加载中”且无重试。默认不启用（0 = 不限时），
+        // 只有显式传 timeoutMs 的调用受影响；不启用时原样透传 options。
+        const opts = options || {};
+        const timeoutMs = Number(opts.timeoutMs) || 0;
+        const outerSignal = opts.signal;
+        let timer = null;
+        let ctrl = null;
+        let fetchOptions = options;
+        if (timeoutMs > 0 && typeof AbortController !== "undefined") {
+            ctrl = new AbortController();
+            // 调用方自带 signal 时双向联动：外部取消同样中止本次请求
+            if (outerSignal) {
+                if (outerSignal.aborted)
+                    ctrl.abort();
+                else if (outerSignal.addEventListener)
+                    outerSignal.addEventListener("abort", function () { ctrl.abort(); }, { once: true });
             }
-            catch (_) { /* 忽略非 JSON 响应 */ }
-            const error = new Error(detail);
-            error.status = res.status;
-            throw error;
+            fetchOptions = Object.assign({}, opts, { signal: ctrl.signal });
+            delete fetchOptions.timeoutMs;
+            timer = setTimeout(function () { ctrl.abort(); }, timeoutMs);
         }
-        return res.json();
+        try {
+            const res = await fetch(BASE + path, fetchOptions);
+            if (!res.ok) {
+                let detail = res.status + " " + res.statusText;
+                try {
+                    const body = await res.json();
+                    if (Array.isArray(body.detail)) {
+                        // FastAPI 422 校验错误：detail 是数组，逐条转成可读文本
+                        detail = body.detail.map(function (item) {
+                            const loc = Array.isArray(item.loc) ? item.loc.join(".") : "";
+                            return (loc ? loc + ": " : "") + (item.msg || JSON.stringify(item));
+                        }).join("; ");
+                    }
+                    else {
+                        detail = body.detail || body.message || JSON.stringify(body);
+                    }
+                }
+                catch (_) { /* 忽略非 JSON 响应 */ }
+                const error = new Error(detail);
+                error.status = res.status;
+                throw error;
+            }
+            return res.json();
+        }
+        catch (err) {
+            if (ctrl && ctrl.signal.aborted && !(outerSignal && outerSignal.aborted)) {
+                throw new Error("请求超时（" + Math.round(timeoutMs / 1000) + "s），请重试");
+            }
+            throw err;
+        }
+        finally {
+            if (timer)
+                clearTimeout(timer);
+        }
     }
     function terminalSessionQuery(sessionId) {
         if (!sessionId)
@@ -1097,11 +1133,11 @@ const api_url = (typeof location !== "undefined" && /^https?:$/.test(location.pr
             + "&key=" + encodeURIComponent(key) + "&v=" + encodeURIComponent(v));
     }
     function fileRoundsTouched(sessionId) {
-        return request("/file_diff/rounds_touched?session_id=" + encodeURIComponent(sessionId || "default"));
+        return request("/file_diff/rounds_touched?session_id=" + encodeURIComponent(sessionId || "default"), { timeoutMs: 30000 });
     }
     function fileRoundDiff(sessionId, round) {
         return request("/file_diff/round_diff?session_id=" + encodeURIComponent(sessionId || "default")
-            + "&round=" + encodeURIComponent(round));
+            + "&round=" + encodeURIComponent(round), { timeoutMs: 30000 });
     }
     function fileFullView(sessionId, key) {
         return request("/file_diff/full_view?session_id=" + encodeURIComponent(sessionId || "default")

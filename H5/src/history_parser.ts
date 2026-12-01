@@ -302,6 +302,9 @@ interface HistoryParserApi {
       rounds_limit: evt.rounds_limit != null ? Number(evt.rounds_limit) : null,
       timeout_seconds: evt.timeout_seconds != null ? Number(evt.timeout_seconds) : null,
       started_at: evt.timestamp || "",
+      // 执行模型：start 初值 + 最新 model_call 覆盖（中途可切换，取最新）；
+      // 缺字段=老数据未知，null=与父级相同，字符串=独立模型展示名。
+      model: ("model" in evt) ? evt.model : undefined,
       // 块体条目（model_call/tool_start/tool_result/todo 按 seq 归位）
       entries: [],
       // done 聚合字段（无 done 事件 = 中断遗留，仍渲染已完成部分）
@@ -349,10 +352,13 @@ interface HistoryParserApi {
     }
     // delta 仅实时推流（JSONL 白名单本就不含，防御式跳过）
     if (evt.phase === "delta" || evt.phase === "heartbeat") return;
+    // model_call 携带本轮实际模型：覆盖 record.model（最新优先，中途切换可感知）
+    if (evt.phase === "model_call" && ("model" in evt)) block.model = evt.model;
     block.entries.push({
       source_event_index: eventIndex,
       phase: evt.phase,
       seq: evt.seq != null ? Number(evt.seq) : null,
+      model: ("model" in evt) ? evt.model : undefined,
       reasoning_content: typeof evt.reasoning_content === "string" ? evt.reasoning_content : "",
       content: typeof evt.content === "string" ? evt.content : "",
       tool_calls: Array.isArray(evt.tool_calls) ? evt.tool_calls : null,

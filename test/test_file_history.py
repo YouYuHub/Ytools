@@ -2,6 +2,7 @@
 """V2 文件历史版本链测试（docs/file_diff.md §9）：record_change / diff 视图 / 撤回 / 回退 / 保留 / 保存。"""
 # 标准库
 import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -976,3 +977,85 @@ def test_executor_hook_flags_resync_and_passes_round(workdir):
     assert result.get("_file_history_resync") == {"recorded": 1}
     # 无 JSONL 测试环境：注入轮次即 live 轮
     assert _resync_versions(workdir)[-1]["round"] == 7
+
+
+def test_rounds_index_maintained_and_matches_legacy_scan(workdir):
+    """轮次索引随写入增量维护；索引路径与全量扫描同口径。"""
+    proj = workdir["target"].parent
+    a_file, b_file = proj / "a.py", proj / "b.py"
+    _record(a_file, "", "a = 1\n", rnd=1)
+    _record(b_file, "", "b = 1\n", rnd=1)
+    _record(a_file, "a = 1\n", "a = 2\n", rnd=2)
+    root = store._root_dir(SESSION)
+    index_path = root / "rounds.json"
+    assert index_path.exists(), "写入后应生成轮次索引"
+    data = json.loads(index_path.read_text(encoding="utf-8"))
+    assert data.get("complete") is True
+    by_key = data["by_key"]
+    assert len(by_key) == 2
+    assert by_key[store.file_key(str(a_file))] == {"1": 1, "2": 1}
+    assert by_key[store.file_key(str(b_file))] == {"1": 1}
+    # 索引路径结果
+    indexed = store.rounds_touched(SESSION)
+    assert indexed["rounds"] == [
+        {"round": 1, "files": 2, "changes": 2},
+        {"round": 2, "files": 1, "changes": 1},
+    ]
+    # 删掉索引回退全量扫描：结果一致
+    index_path.unlink()
+    assert store._rounds_index(SESSION) is None
+    assert store.rounds_touched(SESSION) == indexed
+    # 下次写入自动重建完整索引
+    _record(b_file, "b = 1\n", "b = 2\n", rnd=2)
+    rebuilt = json.loads(index_path.read_text(encoding="utf-8"))
+    assert rebuilt.get("complete") is True
+    assert rebuilt["by_key"][store.file_key(str(a_file))] == {"1": 1, "2": 1}
+    assert rebuilt["by_key"][store.file_key(str(b_file))] == {"1": 1, "2": 1}
+
+
+def test_round_diff_cache_hit_and_invalidation(workdir):
+    """round_diff 结果缓存：重复命中同一对象；追加/删除失配重算。"""
+    proj = workdir["target"].parent
+    a_file, b_file = proj / "a.py", proj / "b.py"
+    _record(a_file, "", "a = 1\n", rnd=1)
+    _record(b_file, "", "b = 1\n", rnd=1)
+    first = store.round_diff(SESSION, 1)
+    assert first["stats"]["files"] == 2
+    second = store.round_diff(SESSION, 1)
+    assert second is first, "无变更重复读应命中内存缓存"
+    # 同轮追加改动：计数变化 → 重算且内容更新
+    _record(a_file, "a = 1\n", "a = 1\na = 2\n", rnd=1)
+    third = store.round_diff(SESSION, 1)
+    assert third is not first
+    assert third["stats"] == {"files": 2, "added": 3, "removed": 0}
+    assert store.round_diff(SESSION, 1) is third
+    # 删除文件链：索引同步清理，缓存失配
+    assert store.delete_file_history(SESSION, store.file_key(str(b_file))) is True
+    data = json.loads((store._root_dir(SESSION) / "rounds.json").read_text(encoding="utf-8"))
+    assert store.file_key(str(b_file)) not in data["by_key"]
+    fourth = store.round_diff(SESSION, 1)
+    assert fourth is not third
+    assert [f["display_path"] for f in fourth["files"]] == [str(a_file)]
+
+
+def test_round_diff_legacy_fallback_without_index(workdir):
+    """无索引老会话：回退全量扫描，结果与索引路径一致。"""
+    proj = workdir["target"].parent
+    a_file = proj / "a.py"
+    _record(a_file, "", "a = 1\n", rnd=1)
+    _record(a_file, "a = 1\n", "a = 2\n", rnd=1)
+    indexed = store.round_diff(SESSION, 1)
+    (store._root_dir(SESSION) / "rounds.json").unlink()
+    legacy = store.round_diff(SESSION, 1)
+    assert legacy == indexed
+
+
+def test_diff_stats_truncated_counts_full_lines(workdir):
+    """_diff_stats 截断只影响文本：+N/-M 统计走完全部行，不再少计。"""
+    old = "".join("old-%04d data\n" % i for i in range(3000))
+    new = "".join("new-%04d data\n" % i for i in range(3000))
+    info = store._diff_stats(old, new, "big.py")
+    assert info["diff_truncated"] is True
+    assert len(info["diff"]) <= 20000 + 200, "截断文本受上限约束"
+    assert info["lines_added"] == 3000 and info["lines_removed"] == 3000
+    assert info["diff_skipped"] == ""

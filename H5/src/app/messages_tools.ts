@@ -195,6 +195,10 @@
   // tool_result/todo/done）与历史回放（history_parser 聚合的 agentBlock
   // 记录）共用同一状态机；首次运行自动展开，用户手动折叠后保留状态，
   // done 后折叠为摘要态，点击头部可再展开。
+  // 块内布局与主区统一：思考/正文/工具平铺，连续思考/工具由 processGroups
+  // 收进「处理过程」组（默认折叠），正文打断分组、始终可见；轮次只做数据
+  // 归位与统计（执行过程头显示 N 轮 · M 次工具调用）。全部过程另有「执行
+  // 过程」总折叠（默认展开，最终回复区在其之外始终可见）。
 
   const SUB_AGENT_STATUS_TEXT: any = {
     done: "已完成",
@@ -254,7 +258,11 @@
     let taskText = "";
     const taskSection = el("div", "agent-task-section");
     let todoItems: any = null;
-    let rounds: any = [];          // [{seq, el, thinkBlock, contentLabel, contentEl, toolEntries: Map}]
+    let rounds: any = [];          // [{seq, thinkBlock, contentEl, contentText, toolEntries, toolCount, hydrated}]（纯数据：统计/回填/搜索锚点，DOM 平铺）
+    let roundsWrap: any = null;    // 执行过程总折叠容器（懒建：首轮到达时创建）
+    let roundsHead: any = null;
+    let roundsBody: any = null;
+    let roundsCountsEl: any = null;
     let status = "running";
     let finalReplyText = "";
     let usageTotal: any = null;
@@ -265,6 +273,25 @@
     let parentRound: any = null;
     let approvalWaiting = false;
     let activityText = "运行中";
+    // 执行模型三态：undefined=老数据未知，null=与父级相同，字符串=独立模型展示名
+    let agentModel: any = undefined;
+    let headBaseTitle = "";
+    let agentLimitsText = "";
+    /** 头部基础说明：轮次上限/超时 + 执行模型（老数据未知时不写模型行）。 */
+    function paintAgentBaseTitle() {
+      const modelText = agentModel === undefined ? ""
+        : "子任务模型：" + (agentModel == null || agentModel === "" ? "与父级相同" : agentModel);
+      headBaseTitle = agentLimitsText + (agentLimitsText && modelText ? "；" : "") + modelText;
+      paintHeadTitle();
+    }
+    /** 头部 hover：基础说明（轮次上限/超时/模型）+ 时间戳（setTimestamp 落盘
+     * 到 dataset.stageTime）。与工具块同口径：只走 title，不加右侧时间标签；
+     * setTimestamp 经 _agentRepaintHead 回调重绘，与事件到达顺序无关。 */
+    function paintHeadTitle() {
+      const ts = (wrap.dataset && wrap.dataset.stageTime) || "";
+      head.title = headBaseTitle + (headBaseTitle && ts ? "\n" : "") + ts;
+    }
+    (wrap as any)._agentRepaintHead = paintHeadTitle;
     function applyProgress(evt: any) {
       if (isDone) return;
       const labels: any = { queued: "排队中", model: "请求模型", tools: "执行工具", retrying: "重试中",
@@ -356,11 +383,68 @@
       return null;
     }
 
-    /** model_call：新开一轮分区。思考复用主区 think-block（默认折叠+流式
-     * 三点动画），正文区始终显示（空时隐藏标题），工具行复用
-     * 主区 tool-block（默认折叠）。authoritative=true 表示来自 model_call
-     * 权威整轮数据（或历史回放）：思考/正文按整轮数据替换（delta 流式期间
-     * 已实时显示同内容），避免重复叠加。 */
+    /** 块内过程分组同步：与主区同口径（连续思考/工具收进「处理过程」组，
+     * 正文平铺打断分组）。走 syncStages（不带 roundFold——agent 容器无轮锚点，
+     * 全量 sync 会把主区折叠当过期解散）。结构变更后显式调用；类名变化由
+     * processGroups 的 MutationObserver 自动补同步（100ms 防抖）。 */
+    function syncProcessGroups() {
+      if (roundsBody && App.processGroups && App.processGroups.syncStages) App.processGroups.syncStages(roundsBody);
+    }
+
+    /** 执行过程总折叠：默认展开（保持最新正文可见），用户收起后记忆。 */
+    function roundsChoiceKey() {
+      return "agentrounds:" + agentSessionId + ":" + (agentId || "?");
+    }
+    function setRoundsOpen(open: any, user: any) {
+      if (!roundsWrap) return;
+      if (open) roundsWrap.classList.add("open");
+      else roundsWrap.classList.remove("open");
+      roundsHead.setAttribute("aria-expanded", open ? "true" : "false");
+      if (user) {
+        const map = App.__agentRoundOpenChoices || (App.__agentRoundOpenChoices = new Map());
+        if (open) map.delete(roundsChoiceKey());
+        else map.set(roundsChoiceKey(), false);
+        while (map.size > 500) map.delete(map.keys().next().value);
+      }
+    }
+    function paintRoundsCounts() {
+      if (!roundsCountsEl) return;
+      let tools = 0;
+      rounds.forEach(function (r: any) { tools += r.toolCount || 0; });
+      const parts = [rounds.length + " 轮"];
+      if (tools) parts.push(tools + "次工具调用");
+      const text = parts.join(" · ");
+      if (roundsCountsEl.textContent !== text) roundsCountsEl.textContent = text;
+    }
+    function ensureRoundsWrap() {
+      if (roundsWrap) return;
+      roundsWrap = el("div", "agent-rounds");
+      roundsHead = el("button", "agent-rounds-head");
+      roundsHead.type = "button";
+      const chev = el("span", "agent-rounds-chevron");
+      chev.innerHTML = '<svg class="icon" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>';
+      roundsHead.appendChild(chev);
+      roundsHead.appendChild(el("span", "agent-rounds-label", "执行过程"));
+      roundsCountsEl = el("span", "agent-rounds-counts");
+      roundsHead.appendChild(roundsCountsEl);
+      roundsBody = el("div", "agent-rounds-body");
+      roundsWrap.appendChild(roundsHead);
+      roundsWrap.appendChild(roundsBody);
+      const map = App.__agentRoundOpenChoices;
+      setRoundsOpen(!(map && map.get(roundsChoiceKey()) === false), false);
+      roundsHead.addEventListener("click", function () {
+        setRoundsOpen(!roundsWrap.classList.contains("open"), true);
+      });
+      body.appendChild(roundsWrap);
+      paintRoundsCounts();
+    }
+
+    /** model_call：轮次只做数据归位（统计/回填/搜索锚点），DOM 与主区同口径
+     * 平铺：思考块 → 正文块 → 工具块依次追加进执行过程体内，连续思考/工具
+     * 由 processGroups 收进「处理过程」组（默认折叠），正文打断分组、始终
+     * 可见。authoritative=true 表示来自 model_call 权威整轮数据（或历史回
+     * 放）：思考/正文按整轮数据替换（delta 流式期间已实时显示同内容），空
+     * 思考/空正文节点直接摘除（避免空节点污染分组计数与打断连续段）。 */
     function beginRound(evt: any, authoritative?: any) {
       let round = findRound(evt.seq);
       if (!round && evt.seq != null && rounds.length) {
@@ -368,52 +452,41 @@
         // 兼容旧流：无 seq 的 delta 先建隐式轮，后续 model_call 认领归位
         if (last.seq == null && !last.hydrated) {
           last.seq = evt.seq;
-          const labelEl = last.el.querySelector(".agent-round-label");
-          if (labelEl) labelEl.textContent = "第 " + evt.seq + " 轮";
           round = last;
         }
       }
       if (!round) {
-        const section = el("div", "agent-round");
-        if (rounds.length) section.appendChild(el("div", "agent-round-divider"));
-        section.appendChild(el("div", "agent-round-label", "第 " + (evt.seq != null ? evt.seq : rounds.length + 1) + " 轮"));
-        const thinkBlock = App.buildThinkBlock();          // 思考：默认折叠 + 流式三点
-        const contentLabel = el("div", "agent-label is-empty", "正文"); // 正文始终显示，无内容隐藏标题
+        ensureRoundsWrap();
+        const thinkBlock = App.buildThinkBlock(); // 思考：默认折叠 + 流式三点
         const contentEl = el("div", "agent-content");
-        const toolsWrap = el("div", "agent-tools");
-        section.appendChild(thinkBlock.wrap);
-        section.appendChild(contentLabel);
-        section.appendChild(contentEl);
-        section.appendChild(toolsWrap);
+        roundsBody.appendChild(thinkBlock.wrap);
+        roundsBody.appendChild(contentEl);
         round = {
           seq: evt.seq,
-          el: section,
           thinkBlock: thinkBlock,
-          contentLabel: contentLabel,
           contentEl: contentEl,
           contentText: "",
-          toolsWrap: toolsWrap,
           toolEntries: new Map(),
+          toolCount: 0,
           hydrated: false,
         };
         rounds.push(round);
-        body.appendChild(section);
+        paintRoundsCounts();
+      }
+      if (evt.model !== undefined && evt.model !== agentModel) {
+        agentModel = evt.model; // model_call 携带本轮实际模型（中途切换可感知）
+        paintAgentBaseTitle();
       }
       if (typeof evt.reasoning_content === "string" && evt.reasoning_content) {
         // 替换式写入：与 delta 流式期间累积的内容一致，防止重复叠加
         round.thinkBlock.setText(evt.reasoning_content);
         round.thinkBlock.wrap.classList.remove("is-empty");
-      } else if (authoritative && !round.thinkBlock.textContent()) {
-        round.thinkBlock.wrap.classList.add("is-empty");
       }
       if (typeof evt.content === "string" && evt.content) {
         round.contentText = evt.content;
         App.renderPreservingWidgets(round.contentEl, Markdown.render(evt.content));
-        round.contentLabel.classList.remove("is-empty");
         App.highlightCodeBlocks(round.contentEl);
         App.updateCodeblockCopyButtons();
-      } else if (authoritative && !round.contentText) {
-        round.contentLabel.classList.add("is-empty");
       }
       (evt.tool_calls || []).forEach(function(call: any) {
         const fn = call.function || {};
@@ -424,7 +497,17 @@
       if (authoritative) {
         round.hydrated = true;
         round.thinkBlock.done(); // 权威数据到达：清除流式三点指示
+        // 空节点剪枝：无思考/无正文则摘除（迟到增量到达时 appendLiveDelta 会
+        // 重新挂回，保证可见；顺序在极端乱序下可能略有偏差，可接受）
+        if (!round.thinkBlock.textContent()) {
+          const thinkWrap = round.thinkBlock.wrap;
+          if (thinkWrap.parentNode) thinkWrap.parentNode.removeChild(thinkWrap);
+        }
+        if (!round.contentText) {
+          if (round.contentEl.parentNode) round.contentEl.parentNode.removeChild(round.contentEl);
+        }
       }
+      syncProcessGroups();
       return round;
     }
 
@@ -435,13 +518,16 @@
       try { return JSON.stringify(argsText, null, 2); } catch (e) { return String(argsText); }
     }
 
-    /** 轮内工具行：复用主区 tool-block（头部折叠，主体=输入/输出），返回
-     * 与主区一致的 ui 控制器（tool_start 标执行中 / tool_result 填结果）。 */
+    /** 工具行：复用主区 tool-block，直接追加进执行过程体（与思考/正文平铺，
+     * 由 processGroups 按连续段分组）。返回与主区一致的 ui 控制器。 */
     function addToolLine(round: any, name: any, argsText: any, resultText: any, toolCallId: any) {
       const block = App.buildToolBlock(name, { sessionId: agentSessionId, agentId: agentId, toolCallId: toolCallId, round: parentRound });
       if (argsText != null && argsText !== "") block.setInput(normalizeArgsText(argsText));
       if (resultText != null) block.setOutput(resultText);
-      round.toolsWrap.appendChild(block.wrap);
+      roundsBody.appendChild(block.wrap);
+      round.toolCount += 1;
+      paintRoundsCounts();
+      syncProcessGroups();
       return block;
     }
 
@@ -475,13 +561,14 @@
       const rc = typeof evt.reasoning_delta === "string" ? evt.reasoning_delta : "";
       const ct = typeof evt.content_delta === "string" ? evt.content_delta : "";
       if (rc) {
+        if (!round.thinkBlock.wrap.parentNode) roundsBody.appendChild(round.thinkBlock.wrap); // 迟到增量：剪枝后重新挂回
         round.thinkBlock.wrap.classList.remove("is-empty");
         round.thinkBlock.add(rc);
         round.thinkBlock.streaming();
       }
       if (ct) {
+        if (!round.contentEl.parentNode) roundsBody.appendChild(round.contentEl); // 迟到增量：剪枝后重新挂回
         round.contentText = (round.contentText || "") + ct;
-        round.contentLabel.classList.remove("is-empty");
         round.contentEl.classList.remove("is-empty");
         scheduleContentRender(round);
       }
@@ -659,9 +746,11 @@
           if (evt.rounds_limit != null) roundsLimit = Number(evt.rounds_limit);
           activityText = evt.queued ? "排队中" : "运行中";
           if (!approvalWaiting && !isDone) badge.textContent = activityText;
-          head.title = "模型调用轮次上限：" + (roundsLimit > 0 ? roundsLimit : "不限制") +
+          if (evt.model !== undefined) agentModel = evt.model;
+          agentLimitsText = "模型调用轮次上限：" + (roundsLimit > 0 ? roundsLimit : "不限制") +
             "；整体超时：" + (evt.timeout_seconds == null ? "未记录" :
               Number(evt.timeout_seconds) > 0 ? evt.timeout_seconds + " 秒" : "不限制");
+          paintAgentBaseTitle();
           renderBody();
           autoOpen();
           return;
@@ -697,6 +786,10 @@
       hydrate: function(record: any) {
         if (!record) return;
         agentId = record.agent_id || agentId; parentRound = record.round || parentRound;
+        if (record.model !== undefined && record.model !== agentModel) {
+          agentModel = record.model; // 历史回放：record.model 已是最新值
+          paintAgentBaseTitle();
+        }
         (record.entries || []).forEach(function(entry: any) {
           const evt = Object.assign({}, entry, { phase: entry.phase });
           if (entry.phase === "model_call") {

@@ -345,6 +345,29 @@ def resolve_sub_agent_vision_enabled(parent_vision_enabled: bool | None) -> bool
     return parent_vision_enabled if parent_vision_enabled is not None else True
 
 
+def describe_sub_agent_model() -> str | None:
+    """当前子任务模型的展示名（`provider/model_name`），供 start/model_call 事件携带。
+
+    - sub_agent_model 角色已配置且有效（与 _resolve_request_model_config /
+      resolve_sub_agent_vision_enabled 同口径）→ 返回展示名；
+    - 未配置/配置失效/协议不符 → 返回 None（= 与父级聊天模型相同）；
+    - 解析失败保守返回 None（展示缺失不影响任务执行）。
+
+    前端据此在子任务头 hover 中显示实际执行模型；缺字段的老数据视为未知。
+    """
+    try:
+        selection = get_role_selection("sub_agent_model") or {}
+        provider = selection.get("ownership_name")
+        model = selection.get("model_name")
+        if provider and model:
+            chat_config = get_model_config(str(provider), str(model))
+            if isinstance(chat_config, dict) and supports_model(chat_config):
+                return f"{provider}/{model}"
+    except Exception:
+        pass
+    return None
+
+
 def _collect_task_media_references(task: str) -> list[str]:
     """按出现顺序收集任务文本中的 media:// 引用（去重）。
 
@@ -611,6 +634,7 @@ class SubAgentRunner:
             rounds_limit=self.context.max_rounds,
             timeout_seconds=self.context.timeout_seconds,
             queued=queued,
+            model=describe_sub_agent_model(),
         )
 
     async def _emit_done(self, status: str, final_reply: str, error: str | None) -> None:
@@ -935,6 +959,7 @@ class SubAgentRunner:
                 await self._emit(
                     "model_call", seq=self._seq, content=self._live_content,
                     reasoning_content=full_reasoning, tool_calls=[], finish_reason="cancelled",
+                    model=describe_sub_agent_model(),
                 )
             raise
         finally:
@@ -1692,6 +1717,7 @@ class SubAgentRunner:
                 content=assistant_message.get("content"),
                 tool_calls=formatted_tool_calls,
                 provider_state=call.get("provider_state"),
+                model=describe_sub_agent_model(),
             )
             # 工具执行（传入与声明同一份归一化列表，保证 id 一一配对）
             for native_call in normalized_tool_calls:

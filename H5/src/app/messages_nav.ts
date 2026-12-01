@@ -577,11 +577,11 @@
       const nodes = Array.from(target.querySelectorAll(selector));
       const exact = nodes.find((node: any) => node.getAttribute("data-agent-event") === String(match.event_index)
         || node.getAttribute("data-agent-result-event") === String(match.event_index));
-      if (!exact) target.querySelectorAll(".think-block, .tool-block").forEach(function(node: any) { node.classList.add("open"); });
+      if (!exact) target.querySelectorAll(".think-block, .tool-block, .agent-rounds").forEach(function(node: any) { node.classList.add("open"); });
       target = exact || nodes.find((node: any) => String(node.textContent || "").includes(snippet && snippet.text || anchorText)) || target;
     }
     for (let host = target; host && host !== chatInner; host = host.parentElement) {
-      if (host.matches(".think-block, .tool-block, .agent-block, .compaction-bar")) {
+      if (host.matches(".think-block, .tool-block, .agent-block, .agent-rounds, .compaction-bar")) {
         host.classList.add("open");
         const head = host.querySelector && host.querySelector('[aria-expanded]');
         if (head) head.setAttribute("aria-expanded", "true");

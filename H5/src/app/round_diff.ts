@@ -188,20 +188,6 @@
 
   // ---------- 轮底内联汇总块 ----------
 
-  /** 本轮在 chatInner 的最后一个直接子节点（历史轮=用量行，直播轮=msg 容器）。 */
-  function roundAnchor(round: any): any {
-    const inner = chatInner();
-    if (!inner) return null;
-    const kids = inner.children;
-    let last = null;
-    for (let i = 0; i < kids.length; i++) {
-      const n = kids[i];
-      if (n.nodeType === 1 && n.getAttribute && n.getAttribute("data-round") === String(round) &&
-        !(n.classList && n.classList.contains("round-diff-inline"))) last = n;
-    }
-    return last;
-  }
-
   function findBlock(round: any): any {
     const inner = chatInner();
     if (!inner) return null;
@@ -246,6 +232,7 @@
     const block = el("details", "round-diff-inline");
     block.setAttribute("data-round", String(round));
     const head = el("summary", "round-diff-inline-head");
+    head.innerHTML = '<svg class="icon diff-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>';
     head.appendChild(el("span", "round-diff-inline-title", "文件变更"));
     head.appendChild(el("span", "round-diff-inline-meta", headerMetaText(round)));
     block.appendChild(head);
@@ -592,8 +579,16 @@
     loadInflight[key] = true;
     if (!cached || cached.sid !== state.sessionId) renderBodyState(block, "加载中…");
     const sid = state.sessionId;
+    const fetchStart = (typeof performance !== "undefined" && performance.now) ? performance.now() : 0;
     client.fileRoundDiff(sid, num).then(function (data: any) {
       loadInflight[key] = false;
+      if (fetchStart) {
+        const cost = performance.now() - fetchStart;
+        // 慢请求打点（>2s）：区分“请求慢”与“渲染慢”，便于定位性能问题
+        if (cost > 2000 && typeof console !== "undefined" && console.warn) {
+          console.warn("[round-diff] round " + num + " fetch took " + Math.round(cost) + "ms");
+        }
+      }
       if (!block.isConnected || state.sessionId !== sid) return;
       // 块已被重编号（插入后移）：内容归属漂移，丢弃本次结果等下次同步
       if (block.getAttribute("data-round") !== String(round)) return;
@@ -614,32 +609,50 @@
    * 轮底块全量同步（幂等）：清理锚点消失/新鲜数据下无改动的块；
    * 为每个有改动且已渲染的轮次建块并摆到轮底（用量行/直播容器之后）；
    * 展开中的块在改动数变化时刷新内容（直播追加工具时跟进）。
+   * 单遍实现：一次子节点扫描建锚点表 + 一次块查询按轮分组，避免原先
+   * 每轮一次子树扫描（O(轮数×DOM)，活跃轮 1.5s 节奏下会拖慢主线程）。
    */
   function updateInlineBlocks(): void {
     const inner = chatInner();
     if (!inner || !App.messageDiff) return;
     const sid = state.sessionId;
     const fresh = !!sid && sid === cacheSid;
+    // 一遍子节点扫描：轮次 → 本轮最后一个直接子节点（跳过汇总块自身）
+    const anchorByRound: Record<string, any> = {};
+    const kids = inner.children;
+    for (let i = 0; i < kids.length; i++) {
+      const n = kids[i];
+      if (n.nodeType !== 1 || !n.getAttribute) continue;
+      if (n.classList && n.classList.contains("round-diff-inline")) continue;
+      const r = n.getAttribute("data-round");
+      if (r != null) anchorByRound[String(r)] = n;
+    }
+    // 一次块查询：按轮分组（文档序，首个为保留块）
+    const blocksByRound: Record<string, any[]> = {};
     Array.from(inner.querySelectorAll(".round-diff-inline[data-round]")).forEach(function (block: any) {
-      const r = block.getAttribute("data-round");
-      if (!roundAnchor(r)) { block.remove(); return; }
-      if (fresh && !touchedByRound[String(r)]) block.remove();
-      else if (isRoundResolved(r)) block.remove(); // 整轮已确认：撤栏
+      const r = String(block.getAttribute("data-round"));
+      (blocksByRound[r] || (blocksByRound[r] = [])).push(block);
+    });
+    Object.keys(blocksByRound).forEach(function (r) {
+      const list = blocksByRound[r];
+      if (!anchorByRound[r]) { list.forEach(function (b: any) { b.remove(); }); return; }
+      if (fresh && !touchedByRound[r]) { list.forEach(function (b: any) { b.remove(); }); return; }
+      // 整轮已确认：撤栏（保留块的移除在第二阶段统一处理，此处只清重复块）
+      if (isRoundResolved(r)) { list.forEach(function (b: any) { b.remove(); }); return; }
     });
     Object.keys(touchedByRound).forEach(function (r) {
       if (isRoundResolved(r)) return; // 整轮已确认：不再建栏
-      const anchor = roundAnchor(r);
+      const anchor = anchorByRound[r];
       if (!anchor || !anchor.parentNode) return; // 本轮未渲染（分页窗口外）
-      let block = findBlock(r);
+      const list = (blocksByRound[r] || []).filter(function (b: any) { return b.isConnected; });
+      let block = list[0] || null;
+      // 同轮重复块清理（窗口恢复曾把游离旧块补回，与新建块并存）：只留首个
+      for (let i = 1; i < list.length; i++) list[i].remove();
       if (!block) {
         block = buildBlock(r);
         anchor.parentNode.insertBefore(block, anchor.nextSibling);
         if (block.open) ensureLoaded(block, r, false); // 恢复展开态：缓存命中即渲染
       } else {
-        // 同轮重复块清理（窗口恢复曾把游离旧块补回，与新建块并存）：只留首个
-        Array.from(inner.querySelectorAll('.round-diff-inline[data-round="' + r + '"]')).forEach(function (dup: any) {
-          if (dup !== block) dup.remove();
-        });
         // 插入重编号导致内容归属漂移：清掉旧轮内容回懒加载
         if (block._roundDiffLoadedFor != null && String(block._roundDiffLoadedFor) !== String(r)) {
           block._roundDiffLoadedFor = null;
