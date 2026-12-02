@@ -49,6 +49,7 @@ from memory.quote_format import (
     normalize_quotes,
 )
 from memory import file_history as _file_history
+from memory.generation_scope import isolate_generation_memory
 from factory.agent_runtime import tool_registry
 from factory.agent_runtime.todo_runtime import TodoLoopGuard, TodoContext, latest_todo_exchanges
 from factory.agent_runtime.tool_control import run_sync_tool
@@ -891,6 +892,7 @@ RESUME_NUDGE = "上次任务被中断了，请从停止的地方继续完成它�
 RESUMABLE_ROUND_STATUSES = frozenset({"stopped", "interrupted"})
 
 
+@isolate_generation_memory
 async def _run_chat_generation(
     tool_request: ChatLLMRequest,
     stream: _SessionStream,
@@ -3151,7 +3153,8 @@ def _generation_use_worker() -> bool:
     return mode not in {"inline", "main", "off", "false", "0", "no"}
 
 
-async def _wait_worker_idle(proxy, timeout: float = 15.0) -> None:
+async def _wait_worker_idle(proxy, timeout: float = 15.0,
+                            expected_generation: int | None = None) -> bool:
     """等待会话 worker 退出「本次停止所针对的那一轮」生成；超时强制终止兜底。
 
     JSONL 写入是「临时文件 + 原子替换」，强制终止不会损坏已落盘数据；
@@ -3162,10 +3165,19 @@ async def _wait_worker_idle(proxy, timeout: float = 15.0) -> None:
     就 terminate，把正在跑新消息的 worker 强杀（新消息被吃）。现在记下进入时
     的代次：一旦发现代次变了，说明本轮已被新生成接管，立即退让不插手——
     新任务由它自己的生命周期负责，旧停止不再有权限定它。
+
+    返回 False 表示等待期间已有新代次接管（调用方必须退让）；True 表示
+    本轮已空闲，或同代次卡死后已执行强制回收。
     """
     deadline = time.monotonic() + timeout
     seq_reader = getattr(proxy, "generation_seq", None)
-    start_seq = seq_reader() if callable(seq_reader) else None
+    start_seq = (expected_generation if isinstance(expected_generation, int)
+                 else seq_reader() if callable(seq_reader) else None)
+    # 后台硬停止可能在新 generate 派发后才被调度。此时 running 属于新
+    # 代次，必须立即退让，不能把它当旧代次等待并最终强杀。
+    if (callable(seq_reader) and start_seq is not None
+            and seq_reader() != start_seq):
+        return False
     while proxy.is_generation_running():
         if callable(seq_reader):
             current_seq = seq_reader()
@@ -3175,15 +3187,16 @@ async def _wait_worker_idle(proxy, timeout: float = 15.0) -> None:
                     "停止等待退让：生成代次 %s → %s（新任务已接管，不强杀 worker）",
                     start_seq, current_seq,
                 )
-                return
+                return False
         if time.monotonic() >= deadline:
             # 终止前二次确认：期间若已换代，仍以“不插手”为准
             if callable(seq_reader) and start_seq is not None and seq_reader() != start_seq:
                 logger.info("停止等待超时但代次已变化，跳过强杀")
-                return
+                return False
             proxy.terminate("等待旧生成任务退出超时")
-            return
+            return True
         await asyncio.sleep(0.05)
+    return True
 
 
 async def _wait_worker_generation(proxy, stream) -> None:
@@ -3293,26 +3306,35 @@ async def _start_session_generation(proxy, stream, tool_request: ChatLLMRequest,
         if not permission_resume_id and hasattr(session_chat_memory, "_recover_pending_round_checkpoint"):
             # A cached manager can predate the writer's death, including death
             # before a durable tool checkpoint existed. Recheck before new input.
-            session_chat_memory._recover_pending_round_checkpoint()
+            # 软停止后的 .pending 仍属于正在后台退出的旧代；此时恢复会抢在
+            # 新轮写令牌派发前把旧轮再写一遍。真正的进程死亡恢复没有 revoked
+            # 标记，仍按原路径执行。
+            from factory.session_worker import _lease_already_revoked
+            if not _lease_already_revoked(session_id):
+                session_chat_memory._recover_pending_round_checkpoint()
         await session_chat_memory.ensure_session_config_snapshot()
     except Exception as snapshot_error:
         logger.warning(f"会话配置快照失败（不影响本轮对话）: {snapshot_error}")
     if proxy is not None:
+        # 新流只接收下一代事件；bind → start 窗口内的旧 task_done 由
+        # worker 事件 handler 按此目标代次丢弃。
+        stream.worker_generation = proxy.generation_seq() + 1
         proxy.bind_stream(stream)
         # 派发前打戳：本进程先写下本轮 epoch（revoked=0），worker 开跑时收养它。
         # 否则「已派发、worker 尚未进生成循环」的窗口里点停止时无令牌可撤，
         # 旧任务在这段时间写的压缩事件/首轮消息会污染新轮。
+        dispatch_lease = None
         try:
             from factory.agent_runtime.round_lease import lease_path_for, stamp_dispatch_lease
             lease_file = getattr(session_chat_memory, "_file_path", None)
             if lease_file is not None:
-                stamp_dispatch_lease(lease_path_for(lease_file), session_id)
+                dispatch_lease = stamp_dispatch_lease(lease_path_for(lease_file), session_id)
         except Exception as lease_error:  # noqa: BLE001
             logger.warning(f"会话 [{session_id}] 派发打戳失败（worker 将自建令牌）: {lease_error}")
         # Preserve explicit parameter selection across the process boundary.
         # Serializing defaults would turn Chat-only defaults into native opts.
         try:
-            started = proxy.start_generation(tool_request.model_dump(exclude_unset=True), permission_resume_id=permission_resume_id) if permission_resume_id else proxy.start_generation(tool_request.model_dump(exclude_unset=True))
+            started = proxy.start_generation(tool_request.model_dump(exclude_unset=True), permission_resume_id=permission_resume_id, lease=dispatch_lease) if permission_resume_id else proxy.start_generation(tool_request.model_dump(exclude_unset=True), lease=dispatch_lease)
         except Exception as error:
             logger.exception("会话 worker 启动失败")
             await _stream_emit(stream, _sse_error_payload(f"会话 worker 进程启动失败：{error}"))
@@ -3422,8 +3444,14 @@ async def _prepare_chat_stream(tool_request):
     else:
         stream.user_stop_requested = False
         if proxy is not None:
-            proxy.request_stop(reason="interrupt")
-            await _wait_worker_idle(proxy)
+            from factory.session_worker import _lease_already_revoked
+            if not _lease_already_revoked(session_id):
+                proxy.request_stop(reason="interrupt")
+                await _wait_worker_idle(proxy)
+            else:
+                # stop_chat_task 已完成语义停止；不能再次等待正在退出的旧
+                # worker，否则“软停止后立即重发”又退化为同步硬停止。
+                logger.info(f"会话 [{session_id}] 旧轮已软停止，直接派发新消息")
         else:
             stream.stop_requested = True
             stream.task.cancel()
@@ -3901,6 +3929,7 @@ async def stop_chat_task(session_id, *, soft: bool = True):
     session_id = normalize_session_id(session_id)
     stream = _get_session_stream(session_id)
     proxy = peek_worker_proxy(session_id) if _generation_use_worker() else None
+    stop_generation = proxy.generation_seq() if proxy is not None else None
 
     # ---------- 阶段 1：软停止（全部是内存/短 IO 操作） ----------
     # 撤销写令牌：worker 模式下 lease 对象不共享，必须走侧车文件；
@@ -3950,7 +3979,7 @@ async def stop_chat_task(session_id, *, soft: bool = True):
     # 立即结束本会话的主进程 stream：SSE 生成器马上退出，前端不需等旧
     # worker 收尾。旧轮迟到事件由 worker 代理的代次过滤丢弃，不会泄露到
     # 新轮的 stream。
-    if stream is not None and not stream.done:
+    if stream is not None and not getattr(stream, "done", False):
         try:
             await stream.finish()
         except Exception as exc:  # noqa: BLE001
@@ -3958,9 +3987,15 @@ async def stop_chat_task(session_id, *, soft: bool = True):
 
     # ---------- 阶段 2：硬停止（后台，不阻塞调用方） ----------
     if soft:
-        _schedule_hard_stop(session_id, proxy, stop_epoch)
+        # 没有活跃生成、仅有 suspended 审批轮时，没有旧协程可供硬停止
+        # 等待；直接在软停止中完成其轮次收尾，避免刷新后恢复入口错位。
+        inline_active = bool(stream is not None and getattr(stream, "task", None) is not None
+                             and not stream.task.done())
+        if proxy is None and not inline_active:
+            await _stop_saved_permission_tasks(session_id)
+        _schedule_hard_stop(session_id, proxy, stop_epoch, stop_generation)
         return
-    await _hard_stop(session_id, proxy, stop_epoch)
+    await _hard_stop(session_id, proxy, stop_epoch, stop_generation)
 
 
 async def _finalize_round_locally(session_id: str, status: str = "stopped",
@@ -3997,7 +4032,8 @@ async def _finalize_round_locally(session_id: str, status: str = "stopped",
         logger.warning(f"会话 [{session_id}] 本地定稿异常: {exc}")
 
 
-def _schedule_hard_stop(session_id: str, proxy, stop_epoch: str | None = None) -> None:
+def _schedule_hard_stop(session_id: str, proxy, stop_epoch: str | None = None,
+                        stop_generation: int | None = None) -> None:
     """把硬停止丢到后台线程，不占 HTTP 请求。"""
     import threading
 
@@ -4006,9 +4042,9 @@ def _schedule_hard_stop(session_id: str, proxy, stop_epoch: str | None = None) -
     def _runner() -> None:
         try:
             if loop is not None and loop.is_running():
-                asyncio.run_coroutine_threadsafe(_hard_stop(session_id, proxy, stop_epoch), loop)
+                asyncio.run_coroutine_threadsafe(_hard_stop(session_id, proxy, stop_epoch, stop_generation), loop)
             else:  # 事件循环不可用：新建一个跑完就关
-                asyncio.run(_hard_stop(session_id, proxy, stop_epoch))
+                asyncio.run(_hard_stop(session_id, proxy, stop_epoch, stop_generation))
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"会话 [{session_id}] 硬停止失败（不影响软停止）: {exc}")
 
@@ -4027,7 +4063,8 @@ def _capture_event_loop():
             return None
 
 
-async def _hard_stop(session_id: str, proxy, stop_epoch: str | None = None) -> None:
+async def _hard_stop(session_id: str, proxy, stop_epoch: str | None = None,
+                     stop_generation: int | None = None) -> None:
     """资源层收尾：等 worker 退出、收尾权限快照、清理孤儿。
 
     失败不向上抛：软停止已经完成，用户侧状态已正确；这里只是资源回收。
@@ -4053,7 +4090,11 @@ async def _hard_stop(session_id: str, proxy, stop_epoch: str | None = None) -> N
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"会话 [{session_id}] 生成任务退出异常（已忽略）: {exc}")
         if proxy is not None:
-            await _wait_worker_idle(proxy, timeout=15.0)
+            still_owner = await _wait_worker_idle(
+                proxy, timeout=15.0, expected_generation=stop_generation)
+            if not still_owner:
+                logger.info(f"会话 [{session_id}] 新任务已接管，旧硬停止流程退出")
+                return
         await _stop_saved_permission_tasks(session_id)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"会话 [{session_id}] 硬停止收尾异常（已忽略）: {exc}")

@@ -1287,7 +1287,7 @@ class _HistoryPrefixCompactionView:
 class ChatMemoryManager:
     """工具调用历史管理器 - 持久化到文件，支持多会话隔离"""
 
-    def __init__(self, session_id: str, *, read_only: bool = False):
+    def __init__(self, session_id: str, *, read_only: bool = False, recover_pending: bool = True):
         from security.authorization import session as authorize_session
         session_id = authorize_session(session_id)
         self.session_id = session_id
@@ -1332,7 +1332,8 @@ class ChatMemoryManager:
             # 仅新文件/旧格式/内容漂移时才物化 _meta 首行
             if stored_meta != meta:
                 _write_meta_and_entries(self._file_path, meta, entries)
-        self._recover_pending_round_checkpoint()
+        if recover_pending:
+            self._recover_pending_round_checkpoint()
 
     def _sidecar_path(self, suffix: str) -> Path:
         """会话附属侧车文件路径：统一放会话目录 sidecars/ 子目录。
@@ -1650,6 +1651,9 @@ class ChatMemoryManager:
             record["content"] = str(input_text)
         self._assert_lease_writable()
         with self._write_guard():
+            # 等跨进程写锁期间可能已有新一代接管；取得锁后必须再校验，
+            # 否则旧代会把新代的 pending round 一起追加/收尾。
+            self._assert_lease_writable()
             meta, entries = _load_meta_and_entries(self._file_path, self.session_id)
             had_pending_round = self._round_store.pending_round is not None
             completed_round = self._round_store.record_message(record)
@@ -1809,18 +1813,38 @@ class ChatMemoryManager:
         会经 add_chat_history 打断整个生成轮次，把偶发文件占用放大成任务失败。
         """
         payload_checkpoint = dict(checkpoint)
+        lease = getattr(self, "_round_lease", None)
+        lease_epoch = str(
+            (lease.epoch if lease is not None else getattr(self, "_lease_epoch", None)) or ""
+        ) or None
         if payload_checkpoint.get("event") == "chat_round":
             payload_checkpoint.setdefault("writer_pid", os.getpid())
+            if lease_epoch:
+                payload_checkpoint["lease_epoch"] = lease_epoch
             # 主进程在 worker 强制退出后也能按原位置收尾，避免把重发/插入轮
             # 当成新轮追加。此定位信息仅存在于检查点，不进入模型上下文。
             if self._target_round_number is not None:
                 payload_checkpoint["target_round"] = self._target_round_number
             if self._insert_round_number is not None:
                 payload_checkpoint["insert_round"] = self._insert_round_number
-        tmp_path = self._pending_checkpoint_path.with_name(self._pending_checkpoint_path.name + ".tmp")
+        # 不同代任务可能并发等待/写入，不能使用共享的 .pending.tmp：后写者
+        # 会把先写者的临时文件替换走，甚至把另一代内容覆盖进正式检查点。
+        tmp_path = self._pending_checkpoint_path.with_name(
+            self._pending_checkpoint_path.name + f".{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        )
         payload = json.dumps(payload_checkpoint, ensure_ascii=False)
         last_error: OSError | None = None
         for delay in _ATOMIC_WRITE_RETRY_DELAYS:
+            if lease_epoch:
+                try:
+                    current = json.loads(self._pending_checkpoint_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    current = None
+                if isinstance(current, dict):
+                    current_epoch = str(current.get("lease_epoch") or "")
+                    if current_epoch and current_epoch != lease_epoch:
+                        logger.info(f"会话 {self.session_id} 跳过旧代检查点覆盖")
+                        return
             try:
                 tmp_path.write_text(payload, encoding="utf-8")
                 os.replace(tmp_path, self._pending_checkpoint_path)
@@ -1831,6 +1855,20 @@ class ChatMemoryManager:
         logger.warning(f"会话 {self.session_id} 轮次检查点写入失败（保留旧检查点，本轮继续）：{last_error}")
 
     def _clear_pending_checkpoint(self) -> None:
+        """只清理本代检查点；新代接管后的侧车绝不能被旧收尾删除。"""
+        lease = getattr(self, "_round_lease", None)
+        epoch = str(
+            (lease.epoch if lease is not None else getattr(self, "_lease_epoch", None)) or ""
+        ) or None
+        if epoch:
+            try:
+                current = json.loads(self._pending_checkpoint_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                current = None
+            if isinstance(current, dict):
+                current_epoch = str(current.get("lease_epoch") or "")
+                if current_epoch and current_epoch != epoch:
+                    return
         try:
             self._pending_checkpoint_path.unlink()
         except OSError:
@@ -1871,6 +1909,14 @@ class ChatMemoryManager:
                     return "写令牌已撤销"
                 raise
         with self._write_guard():
+            if check_lease:
+                try:
+                    self._assert_lease_writable()
+                except RoundAbandoned as abandoned:
+                    if tolerate_revoked:
+                        logger.info(f"锁内收尾跳过（新代已接管）：{abandoned}")
+                        return "写令牌已撤销"
+                    raise
             meta, entries = _load_meta_and_entries(self._file_path, self.session_id)
             if recover_checkpoint:
                 try:
@@ -1890,6 +1936,7 @@ class ChatMemoryManager:
                         return "记录成功"
                     pending = dict(pending)
                     pending.pop("writer_pid", None)
+                    pending.pop("lease_epoch", None)
                     target = pending.pop("target_round", self._target_round_number)
                     insert = pending.pop("insert_round", self._insert_round_number)
                     self._round_store.pending_round = pending
@@ -5009,6 +5056,13 @@ async def get_chat_memory_manager(session_id: str) -> ChatMemoryManager:
     """
     from security.authorization import session as authorize_session
     session_id = authorize_session(session_id)
+    # 活跃生成任务持有独立实例：其 pending_round / target_round 不属于
+    # 共享读缓存，也不能被上一代任务的收尾清理。任务内工具经 ContextVar
+    # 找到同一实例；普通历史查询仍走下方共享缓存。
+    from memory.generation_scope import scoped_chat_manager
+    scoped = scoped_chat_manager(session_id)
+    if scoped is not None:
+        return scoped
     with _session_lock:
         manager = _session_managers.pop(session_id, None)
         if manager is None:
@@ -5058,6 +5112,12 @@ async def cleanup_chat_memory_manager(session_id: str) -> None:
     principal = current()
     if principal:
         session_id = principal.store.resource_key(session_id)
+    from memory.generation_scope import scoped_chat_manager
+    scoped = scoped_chat_manager(session_id)
+    if scoped is not None:
+        # 本代私有实例不登记在 _session_managers；尤其不能按会话 ID 删除
+        # 已由下一代使用的缓存/状态。作用域随生成协程结束自动释放。
+        return
     with _session_lock:
         if session_id in _session_managers:
             del _session_managers[session_id]

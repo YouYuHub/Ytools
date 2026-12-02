@@ -4303,6 +4303,32 @@ def _cmd_syntax_hints(command: str, exit_code, stdout_text: str, stderr_text: st
     return unique[:3]
 
 
+# 要求真实控制台 stdin 的命令被拒绝时的特征输出（timeout.exe 实测；中英文两版，
+# 具体语言随子进程代码页变化）。注意不是转义问题：timeout 会检查 stdin 是否为
+# 控制台，非 tty 下 stdin 是管道/DEVNULL，直接以 exit=1 退出。
+_CONSOLE_STDIN_REFUSED_SIGNS = (
+    "Input redirection is not supported",
+    "输入重定向",
+    "输入重新定向",
+)
+
+
+def _console_stdin_hint(output_text: str, exit_code, tty: bool):
+    """控制台 stdin 被拒提示（全 shell 通用，不改命令，只解释并给替代写法）。
+
+    触发条件：非 tty + 退出码非 0（None 表示仍在跑，如 interactive 会话内命令
+    已退出）+ 输出含拒绝特征串。pause/choice/set /p 等不受影响（见测试矩阵）。
+    """
+    if tty or exit_code == 0 or not output_text:
+        return None
+    if not any(sign in output_text for sign in _CONSOLE_STDIN_REFUSED_SIGNS):
+        return None
+    return ("该命令要求真实控制台标准输入（如 timeout 检查 stdin 是否为控制台），"
+            "管道/DEVNULL 下会被直接拒绝——与命令转义无关，加 interactive=true 也无用。"
+            "请加 tty=true 重试；若只需等待 N 秒：cmd 可用 ping -n N+1 127.0.0.1 >nul，"
+            "PowerShell 可用 Start-Sleep -Seconds N 代替。")
+
+
 def _append_command_notes(text: str, notes: list) -> str:
     """把补丁/语法提示追加到工具返回末尾（不改动正文结构，便于模型识别）。"""
     if not notes:
@@ -5230,6 +5256,9 @@ def _execute_command_impl(command, shell, work_dir, timeout, background, max_out
         result = start(command, shell_exe, shell_kind, shell_prefix, cwd, session_id,
                        remaining_seconds(timeout), yield_time_ms, output_limit, owner_agent, interactive, tty,
                        tty_rows=tty_rows, tty_cols=tty_cols)
+        hint = _console_stdin_hint(result.get('output') or '', result.get('exit_code'), tty)
+        if hint:
+            guard_notes.append(hint)
         result['message'] = _append_command_notes(result['message'], guard_notes)
         return result
     if background:
@@ -5310,6 +5339,9 @@ def _execute_command_impl(command, shell, work_dir, timeout, background, max_out
     if shell_kind == "cmd":
         guard_notes = guard_notes + _cmd_syntax_hints(
             command, exit_code, stdout_text, stderr_text)
+    hint = _console_stdin_hint((stdout_text or "") + "\n" + (stderr_text or ""), exit_code, tty)
+    if hint:
+        guard_notes.append(hint)
     if not stdout_text and not stderr_text:
         result_text = _append_command_notes(f"{header}\n（无输出）", guard_notes)
         if not structured:

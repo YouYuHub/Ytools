@@ -256,3 +256,29 @@ def test_implicit_short_wait_keeps_local_pipeline_fallback(job, monkeypatch):
     result = bt.try_execute_builtin_command_tool('run_command', {'command': 'echo one | tail -1'})
     assert result['status'] == 'completed'
     assert result['stdout'] == 'last\n'
+
+
+def test_console_stdin_hint_unit():
+    hint = bt._console_stdin_hint('ERROR: Input redirection is not supported, exiting.\n', 1, False)
+    assert hint and 'tty=true' in hint and 'interactive=true' in hint
+    zh = bt._console_stdin_hint('错误: 不支持输入重新定向，立即退出此进程。\n', 1, False)
+    assert zh and 'tty=true' in zh
+    # tty 下不提示；exit=0 不提示；无输出不提示；普通输出不提示
+    assert bt._console_stdin_hint('ERROR: Input redirection is not supported\n', 1, True) is None
+    assert bt._console_stdin_hint('ERROR: Input redirection is not supported\n', 0, False) is None
+    assert bt._console_stdin_hint('', 1, False) is None
+    assert bt._console_stdin_hint('hello\n', 1, False) is None
+    # 仍在跑但输出已含拒绝特征（interactive 会话内命令已退出）：提示
+    assert bt._console_stdin_hint('ERROR: Input redirection is not supported\n', None, False)
+
+
+def test_console_stdin_hint_end_to_end(job, monkeypatch):
+    from factory.agent_runtime import command_leases
+    monkeypatch.setattr(bt, '_resolve_shell', lambda *_: ('cmd', 'cmd', ['/c']))
+    monkeypatch.setattr(bt, '_guard_cmd_pipeline', lambda command: (command, None, []))
+    monkeypatch.setattr(command_leases, 'start', lambda *a, **k: {
+        'status': 'failed', 'exit_code': 1, 'message': 'done',
+        'output': 'ERROR: Input redirection is not supported, exiting the process immediately.\n'})
+    result = bt.try_execute_builtin_command_tool('run_command', {'command': 'timeout /t 8'})
+    assert 'tty=true' in result['message']
+    assert '转义无关' in result['message']

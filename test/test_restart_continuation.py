@@ -142,7 +142,8 @@ def test_worker_start_failure_is_returned_to_creator(restart_env, monkeypatch, m
         if mode=="exception": raise RuntimeError("spawn failed")
         return False
     proxy=SimpleNamespace(set_loop=lambda loop:None,is_generation_running=lambda:False,
-                          bind_stream=lambda stream:None,start_generation=start)
+                          bind_stream=lambda stream:None,start_generation=start,
+                          generation_seq=lambda:0)
     monkeypatch.setattr(cf,"_CHAT_WORKER_MODE","process")
     monkeypatch.setattr(cf,"sweep_dead_worker_proxies",lambda:None)
     monkeypatch.setattr(cf,"get_worker_proxy",lambda sid:proxy)
@@ -171,7 +172,7 @@ def test_worker_preparation_return_always_emits_task_done():
         task=asyncio.create_task(asyncio.sleep(0)); await task
         session_worker._complete_worker_generation(task,adapter)
         await asyncio.sleep(0)
-        assert adapter.done and events.get_nowait()=={"type":"task_done"}
+        assert adapter.done and events.get_nowait()=={"type":"task_done","generation":0}
     asyncio.run(run())
 
 

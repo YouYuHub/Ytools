@@ -433,10 +433,17 @@ async def _interrupt_worker_task(session_id: str, current_task: "asyncio.Task | 
         logger.warning(f"worker 旧生成任务退出异常（已忽略）: {exc}")
 
 
-def _lease_already_revoked(session_id: str) -> bool:
-    """上一轮写令牌是否已撤销（判定能否“不等旧任务就开新轮”）。"""
+def _lease_already_revoked(session_id: str, lease_path=None, epoch=None) -> bool:
+    """指定旧代次的写令牌是否已撤销。
+
+    worker 命令循环不持有登录用户 ContextVar，不能在这里重新按会话 ID
+    推断账号目录；真实 IPC 会同时传入父进程已授权的侧车路径与 epoch。
+    仅旧测试/兼容调用缺少这两个值时才退回原会话 ID 推断。
+    """
     try:
-        from factory.agent_runtime.round_lease import lease_path_for, read_lease_file
+        from factory.agent_runtime.round_lease import check_lease_file, lease_path_for, read_lease_file
+        if lease_path is not None and epoch:
+            return check_lease_file(Path(lease_path), str(epoch))
         from memory.chat_memory import _get_chat_history_file
         data = read_lease_file(lease_path_for(_get_chat_history_file(session_id)))
         return bool(data and data.get("revoked"))
@@ -499,6 +506,8 @@ async def _worker_loop(session_id: str, cmd_conn, evt_conn) -> None:
     # worker 侧代次（每收到一次 generate 自增）：随 task_started/task_done 下发，
     # 让主进程能区分“旧轮迟到的收尾”与“新轮的事件”。
     generation_seq = 0
+    current_lease_path = None
+    current_lease_epoch = None
 
     try:
         while True:
@@ -535,7 +544,7 @@ async def _worker_loop(session_id: str, cmd_conn, evt_conn) -> None:
                             adapter.stop_requested = True
                         old_task = current_task
                         old_task.cancel()
-                        if _lease_already_revoked(session_id):
+                        if _lease_already_revoked(session_id, current_lease_path, current_lease_epoch):
                             logger.info(
                                 "上一轮已被软停止（写令牌已撤销），新轮不等旧任务收尾"
                             )
@@ -544,7 +553,16 @@ async def _worker_loop(session_id: str, cmd_conn, evt_conn) -> None:
                             # 未停止的普通打断：仍然等收尾（旧任务可能正在落盘
                             # 工具结果，让它写完再开新轮更安全）
                             await _interrupt_worker_task(session_id, old_task, user_stop=False)
-                    generation_seq += 1
+                    # The parent allocates the generation before sending this
+                    # command. Sharing that id closes the dispatch window in
+                    # which an old task_done could arrive before task_started.
+                    try:
+                        dispatched_generation = int(raw.get("generation") or 0)
+                    except (TypeError, ValueError):
+                        dispatched_generation = 0
+                    generation_seq = max(generation_seq + 1, dispatched_generation)
+                    current_lease_path = raw.get("lease_path") or None
+                    current_lease_epoch = raw.get("lease_epoch") or None
                     adapter = _WorkerStreamAdapter(session_id, evt_queue, generation=generation_seq)
                     evt_queue.put({"type": "task_started", "generation": generation_seq})
                     current_task = asyncio.create_task(
@@ -630,9 +648,21 @@ async def _worker_loop(session_id: str, cmd_conn, evt_conn) -> None:
                             # 手动停止按 stopped 语义落盘；打断按 interrupted 语义
                             adapter.user_stop_requested = (reason == "user")
                             adapter.stop_requested = True
-                        await _interrupt_worker_task(session_id, current_task, user_stop=(reason == "user"))
+                        current_task.cancel()
+                        if _lease_already_revoked(session_id, current_lease_path, current_lease_epoch):
+                            # 主进程软停止已撤销写令牌并完成轮次定稿。这里若
+                            # await 旧协程，后续 generate 会排在 API 重试/慢工具
+                            # 后面，表现为“后台在跑但页面不更新”。旧协程只后台
+                            # 回收，其迟到写入与 task_done 分别由 lease/代次拦截。
+                            logger.info(f"会话 [{session_id}] 已软停止，worker 不等待旧任务退出")
+                            _reap_task_in_background(current_task, session_id)
+                        else:
+                            await _interrupt_worker_task(session_id, current_task, user_stop=(reason == "user"))
                     else:
-                        evt_queue.put({"type": "task_done", "no_task": True})
+                        evt_queue.put({
+                            "type": "task_done", "no_task": True,
+                            "generation": generation_seq,
+                        })
                 elif ctype == "shutdown":
                     if adapter is not None:
                         adapter.permission_suspend = True
@@ -773,11 +803,14 @@ class SessionWorkerProxy:
         self._generation_running = False
 
     def _read_events(self, conn) -> None:
+        reader_generation = self._latest_generation
         while True:
             try:
                 evt = conn.recv()
             except (EOFError, OSError, ValueError):
                 break
+            if isinstance(evt, dict) and isinstance(evt.get("generation"), int):
+                reader_generation = max(reader_generation, evt["generation"])
             self._dispatch(evt)
         try:
             conn.close()
@@ -787,6 +820,13 @@ class SessionWorkerProxy:
         # 之前只合成 task_done——用户侧"任务终止且什么提示没有"；现在补一条
         # 同构 error SSE 帧并把错误说明落盘 JSONL（与聊天循环错误路径一致）。
         with self._state_lock:
+            # terminate + respawn 会换 Pipe。旧 reader 的 EOF 只属于旧进程，
+            # 绝不能据此清掉新进程已置位的 running，或向新 stream 发 task_done。
+            owns_connection = self._evt_conn is conn or (
+                self._process is None and self._evt_conn is None
+            )
+            if not owns_connection:
+                return
             was_running = self._generation_running
             self._alive = False
             self._generation_running = False
@@ -795,12 +835,17 @@ class SessionWorkerProxy:
             self._dispatch({
                 "type": "sse",
                 "chunk": 'data: ' + json.dumps({'error': crash_message}, ensure_ascii=False) + '\n\n',
+                "generation": reader_generation,
             })
-            self._dispatch_crash_record(crash_message)
-            self._dispatch({"type": "task_done", "reason": "worker_exit_or_crash"})
-        self._dispatch({"type": "worker_exit"})
+            self._dispatch_crash_record(crash_message, reader_generation)
+            self._dispatch({
+                "type": "task_done", "reason": "worker_exit_or_crash",
+                "generation": reader_generation,
+            })
+        # 同 task_done：旧 Pipe 的最后通知不能清除已预留的新代次运行态。
+        self._dispatch({"type": "worker_exit", "generation": reader_generation})
 
-    def _dispatch_crash_record(self, message: str) -> None:
+    def _dispatch_crash_record(self, message: str, generation: int) -> None:
         """worker 崩溃时把错误说明落盘会话 JSONL（与聊天循环错误路径同结构）。
 
         reader 线程不能直接写盘（JSONL 写入靠事件循环侧的管理器缓存与
@@ -812,6 +857,10 @@ class SessionWorkerProxy:
             return
 
         async def _record() -> None:
+            # A new generate may already own the worker by the time the old
+            # reader notices EOF. Its crash must not append to the new round.
+            if self.generation_seq() != generation:
+                return
             try:
                 from memory.chat_memory import get_chat_memory_manager
                 manager = await get_chat_memory_manager(session_id)
@@ -893,7 +942,8 @@ class SessionWorkerProxy:
                 return False
             return _safe_send(conn, payload)
 
-    def start_generation(self, request_data: dict, permission_resume_id: str | None = None) -> bool:
+    def start_generation(self, request_data: dict, permission_resume_id: str | None = None,
+                         lease=None) -> bool:
         """确保 worker 存活并发送 generate 命令。"""
         self._ensure_process()
         try:
@@ -917,13 +967,22 @@ class SessionWorkerProxy:
             # 代次自增：本次 generate 成为「当前需等待的那一轮」，此前的
             # 停止等待方看到代次变化会主动退让（不再插手，更不会强杀）
             self._generation_seq += 1
+            # Reserve the generation before IPC. Until task_started arrives,
+            # every older event (especially task_done) is already known stale;
+            # otherwise it can finish the newly bound stream prematurely.
+            self._latest_generation = max(self._latest_generation, self._generation_seq)
+            dispatched_generation = self._generation_seq
         sent = self._send({
             "type": "generate",
+            "generation": dispatched_generation,
             "request": request_data or {},
             "runtime_ollama_models": runtime_ollama_models,
             "tools_cache": tools_cache,
             "permission_resume_id": permission_resume_id,
             "security_identity": _security_identity(),
+            # 父进程在已授权上下文中确定；worker 不重新推断账号存储位置。
+            "lease_path": str(getattr(lease, "path", "") or ""),
+            "lease_epoch": str(getattr(lease, "epoch", "") or ""),
         })
         if not sent:
             with self._state_lock:
@@ -1067,6 +1126,13 @@ def _make_worker_event_handler(proxy: SessionWorkerProxy) -> Callable[[dict], No
         evt_type = evt.get("type")
         stream = proxy._bound_stream
         if stream is None:
+            return
+        # bind_stream 到新 start_generation 预留代次之间有一个极短窗口。
+        # 旧 task_done 若恰好落在这里，不得直接 finish 新流。
+        expected_generation = getattr(stream, "worker_generation", None)
+        event_generation = evt.get("generation")
+        if (isinstance(expected_generation, int) and isinstance(event_generation, int)
+                and event_generation != expected_generation):
             return
         loop = proxy.loop
         if evt_type == "sse":

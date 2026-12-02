@@ -110,7 +110,7 @@ def test_cached_manager_and_restart_recover_original_round_position(environment,
             monkeypatch.setattr(chat_memory, "_pid_alive", lambda _: False)
             main = chat_memory.ChatMemoryManager(sid)
         else:
-            proxy = SimpleNamespace(request_stop=lambda **kwargs: True, is_generation_running=lambda: False)
+            proxy = SimpleNamespace(request_stop=lambda **kwargs: True, is_generation_running=lambda: False, generation_seq=lambda: 0)
             monkeypatch.setattr(cf, "_generation_use_worker", lambda: True)
             monkeypatch.setattr(cf, "peek_worker_proxy", lambda _: proxy)
             monkeypatch.setattr(cf, "_get_session_stream", lambda _: None)

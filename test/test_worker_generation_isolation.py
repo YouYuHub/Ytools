@@ -96,7 +96,7 @@ class WorkerGenerationIsolationTests(unittest.TestCase):
         self.assertIn("_reap_task_in_background", src,
                       "旧任务应交付后台监控，而不是阻塞命令循环")
         # 关键：撤销分支里不能出现 await 旧任务
-        idx = src.index("_lease_already_revoked(session_id)")
+        idx = src.index("_lease_already_revoked(session_id, current_lease_path, current_lease_epoch)")
         else_at = src.index("else:", idx)
         revoked_branch = src[idx:else_at]
         self.assertIn("_reap_task_in_background", revoked_branch)

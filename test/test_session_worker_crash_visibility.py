@@ -141,12 +141,12 @@ class WorkerEventDispatchTests(unittest.IsolatedAsyncioTestCase):
         evt_queue = queue.Queue()
         adapter = session_worker._WorkerStreamAdapter("adapter-round-test", evt_queue)
         adapter.live_round_no = 3
-        self.assertEqual(evt_queue.get_nowait(), {"type": "live_round_no", "round": 3})
+        self.assertEqual(evt_queue.get_nowait(), {"type": "live_round_no", "round": 3, "generation": 0})
         # 非法值（非数字 / <1）归一为 None，前端按旧后端路径回退
         adapter.live_round_no = "bad"
-        self.assertEqual(evt_queue.get_nowait(), {"type": "live_round_no", "round": None})
+        self.assertEqual(evt_queue.get_nowait(), {"type": "live_round_no", "round": None, "generation": 0})
         adapter.live_round_no = 0
-        self.assertEqual(evt_queue.get_nowait(), {"type": "live_round_no", "round": None})
+        self.assertEqual(evt_queue.get_nowait(), {"type": "live_round_no", "round": None, "generation": 0})
 
     def test_adapter_question_parts_enqueues_event(self):
         import queue
@@ -155,10 +155,10 @@ class WorkerEventDispatchTests(unittest.IsolatedAsyncioTestCase):
         adapter = session_worker._WorkerStreamAdapter("adapter-parts-test", evt_queue)
         parts = [{"type": "text", "text": "hi"}]
         adapter.question_parts = parts
-        self.assertEqual(evt_queue.get_nowait(), {"type": "question_parts", "parts": parts})
+        self.assertEqual(evt_queue.get_nowait(), {"type": "question_parts", "parts": parts, "generation": 0})
         # 非列表值归一为 None
         adapter.question_parts = "not-a-list"
-        self.assertEqual(evt_queue.get_nowait(), {"type": "question_parts", "parts": None})
+        self.assertEqual(evt_queue.get_nowait(), {"type": "question_parts", "parts": None, "generation": 0})
 
     def test_adapter_live_round_model_enqueues_normalized_event(self):
         import queue
@@ -167,17 +167,17 @@ class WorkerEventDispatchTests(unittest.IsolatedAsyncioTestCase):
         adapter = session_worker._WorkerStreamAdapter("adapter-model-test", evt_queue)
         model = {"provider": "供应商", "name": "模型 A", "id": "model-a"}
         adapter.live_round_model = model
-        self.assertEqual(evt_queue.get_nowait(), {"type": "live_round_model", "model": model})
+        self.assertEqual(evt_queue.get_nowait(), {"type": "live_round_model", "model": model, "generation": 0})
         # 非 dict / 空 name 归一为 None（前端按旧后端路径省略模型名）
         adapter.live_round_model = "not-a-dict"
-        self.assertEqual(evt_queue.get_nowait(), {"type": "live_round_model", "model": None})
+        self.assertEqual(evt_queue.get_nowait(), {"type": "live_round_model", "model": None, "generation": 0})
         adapter.live_round_model = {"name": "  "}
-        self.assertEqual(evt_queue.get_nowait(), {"type": "live_round_model", "model": None})
+        self.assertEqual(evt_queue.get_nowait(), {"type": "live_round_model", "model": None, "generation": 0})
         # 只保留 provider/name/id 三个非空字符串字段
         adapter.live_round_model = {"name": "模型 A", "extra": "忽略", "id": ""}
         self.assertEqual(
             evt_queue.get_nowait(),
-            {"type": "live_round_model", "model": {"name": "模型 A"}},
+            {"type": "live_round_model", "model": {"name": "模型 A"}, "generation": 0},
         )
 
     def test_adapter_live_round_usage_total_reaches_main_stream(self):
@@ -188,7 +188,7 @@ class WorkerEventDispatchTests(unittest.IsolatedAsyncioTestCase):
         adapter.live_round_usage_total = {"prompt_tokens": 8, "total_tokens": 9}
         self.assertEqual(
             evt_queue.get_nowait(),
-            {"type": "live_round_usage_total", "usage": {"prompt_tokens": 8, "total_tokens": 9}},
+            {"type": "live_round_usage_total", "usage": {"prompt_tokens": 8, "total_tokens": 9}, "generation": 0},
         )
 
     def test_handler_dispatches_round_and_parts_to_stream(self):

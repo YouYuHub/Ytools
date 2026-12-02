@@ -3037,6 +3037,10 @@ async def get_file_memory_manager(session_id: str) -> FileMemoryManager:
     """
     from security.authorization import session as authorize_session
     session_id = authorize_session(session_id)
+    from memory.generation_scope import scoped_file_manager
+    scoped = scoped_file_manager(session_id)
+    if scoped is not None:
+        return scoped
     with _session_lock:
         if session_id not in _session_managers:
             _session_managers[session_id] = FileMemoryManager(session_id)
@@ -3053,6 +3057,9 @@ async def cleanup_file_memory_manager(session_id: str) -> None:
     principal = current()
     if principal:
         session_id = principal.store.resource_key(session_id)
+    from memory.generation_scope import scoped_file_manager
+    if scoped_file_manager(session_id) is not None:
+        return
     with _session_lock:
         if session_id in _session_managers:
             del _session_managers[session_id]

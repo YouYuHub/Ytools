@@ -145,7 +145,11 @@
     async function reattachIfTaskRunning(streamSessionId, activeStream, completed, wasAttached) {
         if (completed || !wasAttached || !activeStream)
             return false;
-        if (activeStream.stopConfirmed === true)
+        if (activeStream.stopConfirmed === true || activeStream.detached === true)
+            return false;
+        // 停止后立刻重发时旧流已 abort，其 finally 可能在请求响应前抢先收尾；
+        // 当前会话仍相同并不代表旧流有权重连，需识别“当前监听已换成新流”。
+        if (state.activeStream && state.activeStream !== activeStream)
             return false;
         if (state.sessionId !== streamSessionId)
             return false;
@@ -759,8 +763,9 @@
             App.refreshAskBlockStates();
             // 引导/队列消息派发：本轮结束（含停止/出错）后自动发送下一条。
             // 延迟到下一轮事件循环，确保 state.streaming 已清理完毕；已重连时跳过
-            // （任务仍在跑，队列等它真正结束后再派）
-            if (canFlush && !reattached)
+            // （任务仍在跑，队列等它真正结束后再派）。编辑重发脱管的旧流不能
+            // 依据旧任务的结果触发新任务队列，否则新流在途时会静默吞掉待发消息。
+            if (canFlush && !reattached && !wasDetached)
                 setTimeout(function () { App.flushPendingMessages(streamSessionId); }, 0);
         }
     }
@@ -1402,32 +1407,49 @@
             return false;
         // 用户主动停止：本轮结束后不自动派发引导/队列消息（消费一次后复位）
         state.suppressFlushSession = sessionId;
+        const active = state.activeStream && state.activeStream.sessionId === sessionId
+            ? state.activeStream : null;
+        const abort = state.streamingSession === sessionId ? state.abort : null;
+        // 先按停止按钮同款状态机收尾，再发后端请求：abort 后旧流 finally 可能
+        // 在 stopChat 返回前执行，必须让它看到 stopping + stopConfirmed，不能
+        // 以“网络断线”收尾、恢复 ▶ 或抢在新流之前自动重连。
+        const taskHandle = App.taskStatus && App.taskStatus.stopping
+            ? App.taskStatus.stopping(sessionId) : null;
+        if (active) {
+            active.stopConfirmed = true;
+            active.detached = true;
+            active.completed = true;
+        }
+        if (abort)
+            abort.abort();
+        App.refreshComposerButtons();
         try {
             await API.stopChat(sessionId);
+            if (App.taskStatus && App.taskStatus.stopped)
+                App.taskStatus.stopped(sessionId, taskHandle);
         }
         catch (error) {
+            if (active)
+                active.stopConfirmed = false;
+            if (App.taskStatus && App.taskStatus.stopFailed)
+                App.taskStatus.stopFailed(sessionId, error, taskHandle);
             state.suppressFlushSession = null;
             App.toast("停止原任务失败：" + error.message);
+            App.refreshComposerButtons();
             return false;
         }
         // 中止本地监听（后端任务已由 stopChat 收尾；abort 触发旧 send 的
-        // finally 兜底清理，节点已脱管不会误删新内容）
-        if (state.activeStream && state.activeStream.sessionId === sessionId) {
-            if (state.abort)
-                state.abort.abort();
-            // detached 标记：旧流收尾的失败重载兜底跳过（本轮即将被删除/重发，
-            // 新一轮流式渲染已在路上，重载会把新节点整段重建掉）
-            state.activeStream.detached = true;
-            state.activeStream.completed = true;
+        // finally 兜底清理，节点已脱管不会误删新内容）。这里只能释放仍属于
+        // 旧流的引用，不能在停止请求等待期间误清别的会话/已建立的新流。
+        if (state.activeStream === active)
             state.activeStream = null;
-        }
-        if (state.streamingSession === sessionId) {
+        if (state.streamingSession === sessionId && (!active || state.activeStream === null)) {
             state.streaming = false;
             state.streamingSession = null;
-            // 本地监听已中止：清掉所属控制器（旧 send 的 finally 因 wasAttached
-            // 已为 false 不会清理；下次 send 会重新创建）
             state.abort = null;
         }
+        if (App.setResumeAvailable)
+            App.setResumeAvailable(sessionId, false);
         App.refreshComposerButtons();
         return true;
     }
