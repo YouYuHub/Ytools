@@ -100,10 +100,13 @@ function resumeContext({ resumeImpl, uncertain = false, refreshImpl } = {}) {
   };
   const source = stripTypeScriptTypes(fs.readFileSync(path.join(__dirname, "../src/app/chat.ts"), "utf8"));
   // 切片包含 findReusableLiveContainer（resume 依赖它找暂停轮容器）
+  // 与 reattachIfTaskRunning（收尾断线重连用）
+  const helperStart = source.indexOf("  async function reattachIfTaskRunning(");
+  const helperEnd = source.indexOf("  // 发送前的不确定态处理", helperStart);
   const start = source.indexOf("  function findReusableLiveContainer(");
   const end = source.indexOf("\n  sendBtn.addEventListener(", start);
   context.__box = {};
-  vm.runInNewContext(source.slice(start, end) + "\n__box.fn = resume;", context);
+  vm.runInNewContext(source.slice(helperStart, helperEnd) + source.slice(start, end) + "\n__box.fn = resume;", context);
   return { calls, state, chatInner, document, resume: context.__box.fn, close: () => dom.window.close() };
 }
 

@@ -141,6 +141,32 @@
     } catch (_) { /* 后端仍不可用：保持“连接已中断”，发送时再自动确认 */ }
   }
 
+  // 发送/继续流异常结束后的自动重连：SSE 消费端可能先于后台任务结束
+  // （代理超时/网络抖动/消费端异常），而“断线不断任务”语义下后端继续跑——
+  // 此时直接 idle 会造成“按钮空闲、任务仍跑、刷新才见进度”的分裂。
+  // 查一次后端状态，仍在跑就地附接。单次触发（附接流收尾不重复触发，
+  // 天然无循环）。用户主动停止/切走会话/旧流脱管时跳过。
+  // 返回 true=已发起重连（调用方跳过重载与队列派发）。
+  async function reattachIfTaskRunning(streamSessionId: any, activeStream: any, completed: any, wasAttached: any) {
+    if (completed || !wasAttached || !activeStream) return false;
+    if (activeStream.stopConfirmed === true) return false;
+    if (state.sessionId !== streamSessionId) return false;
+    let status: any = null;
+    try {
+      status = await API.streamStatus(streamSessionId);
+    } catch (_) { return false; } // 后端不可达：保持现有失败态
+    if (!status || !status.running) return false;
+    if (state.sessionId !== streamSessionId) return false;
+    if (state.streaming && state.streamingSession === streamSessionId) return false; // 期间已有新流
+    App.toast("连接中断，后台任务仍在运行，已自动重连");
+    try {
+      const pending = App.attachStreamSession(streamSessionId);
+      // 附接独立跑完全程（不 await：收尾剩余工作不等它）；单测桩可能返回非 Promise
+      if (pending && typeof pending.catch === 'function') pending.catch(function () { /* 附接流自带收尾 */ });
+    } catch (_) { return false; }
+    return true;
+  }
+
   // 发送前的不确定态处理：后端中断/重启后旧任务已消失时自动确认并收尾，
   // 返回 true=可继续发送，false=已拦截（重连中/后端不可用，输入保留）。
   async function ensureSendable() {
@@ -672,9 +698,11 @@
         else if (App.setResumeAvailable) App.setResumeAvailable(streamSessionId, false);
       }
       App.refreshComposerButtons();
-      if (shouldReloadVisibleSession) {
+      // 发送流异常结束但后端任务仍在：就地附接重连（跳过重载与队列派发）
+      const reattached = await reattachIfTaskRunning(streamSessionId, activeStream, completed, wasAttached);
+      if (shouldReloadVisibleSession && !reattached) {
         setTimeout(function () { App.openSession(streamSessionId); }, 0);
-      } else if (!wasDetached && liveRound != null && (streamFailed || fin.empty)) {
+      } else if (!reattached && !wasDetached && liveRound != null && (streamFailed || fin.empty)) {
         // 原地重发/插入重答失败（网络中断/停止/空回复等）：屏幕手术已做过但
         // 后端可能未收尾提交，重载会话与 JSONL 对齐
         setTimeout(function () { App.openSession(streamSessionId); }, 0);
@@ -687,8 +715,9 @@
       // 流结束后刷新提问卡片可答性：出现过普通用户消息/更新提问后旧卡片转为过期
       App.refreshAskBlockStates();
       // 引导/队列消息派发：本轮结束（含停止/出错）后自动发送下一条。
-      // 延迟到下一轮事件循环，确保 state.streaming 已清理完毕
-      if (canFlush) setTimeout(function () { App.flushPendingMessages(streamSessionId); }, 0);
+      // 延迟到下一轮事件循环，确保 state.streaming 已清理完毕；已重连时跳过
+      // （任务仍在跑，队列等它真正结束后再派）
+      if (canFlush && !reattached) setTimeout(function () { App.flushPendingMessages(streamSessionId); }, 0);
     }
   }
 
@@ -842,14 +871,16 @@
         else if (App.setResumeAvailable) App.setResumeAvailable(streamSessionId, false);
       }
       App.refreshComposerButtons();
-      if (shouldReloadVisibleSession) {
+      // 续跑流异常结束但后端任务仍在：就地附接重连（跳过重载与队列派发）
+      const reattached = await reattachIfTaskRunning(streamSessionId, activeStream, completed, wasAttached);
+      if (shouldReloadVisibleSession && !reattached) {
         setTimeout(function () { App.openSession(streamSessionId); }, 0);
       }
       if (state.sessionId === streamSessionId) {
         App.scheduleContextTokenStatsRefresh(App.CONTEXT_STATS_EVENT_DEBOUNCE_MS, streamSessionId);
       }
       App.refreshAskBlockStates();
-      if (canFlush) setTimeout(function () { App.flushPendingMessages(streamSessionId); }, 0);
+      if (canFlush && !reattached) setTimeout(function () { App.flushPendingMessages(streamSessionId); }, 0);
     }
   }
 
