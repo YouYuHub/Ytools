@@ -183,3 +183,18 @@ test('分页重绘不暂存轮底改动汇总块（由 roundDiff 按轮重建，
     assert.equal(chat.querySelectorAll('.round-diff-inline').length,0,'汇总块不应被暂存补回');
   }finally{f.dom.window.close();}
 });
+test('分页重绘不暂存过程组头与轮折叠头（派生头由同步重建，不堆底）',async()=>{
+  const f=setupCatchUp(()=>page());try{
+    const opened=await f.pages.open('a');
+    f.w.App.renderRecords(opened.records);
+    const chat=f.w.document.querySelector('#chat');
+    const live=f.w.document.createElement('div');live.className='msg';live.textContent='live';
+    const group=f.w.document.createElement('div');group.className='process-group-summary';
+    const fold=f.w.document.createElement('div');fold.className='round-fold-summary';
+    chat.appendChild(group);chat.appendChild(live);chat.appendChild(fold);
+    await f.pages.loadBefore(61);
+    assert.ok(chat.contains(live),'实时节点应保留');
+    assert.equal(chat.querySelectorAll('.process-group-summary').length,0,'过程组头不应被暂存补回');
+    assert.equal(chat.querySelectorAll('.round-fold-summary').length,0,'轮折叠头不应被暂存补回（否则堆在末尾且无同步纠正）');
+  }finally{f.dom.window.close();}
+});
