@@ -542,7 +542,7 @@ SUB_AGENT_TODO_REMIND_MAX=1     # 收尾时 todo 未完成提醒上限（额度�
 - **SSE 事件**：`tool_return` 消息附带 `file_diff` 字段（与 result 并列），前端工具块输出区渲染彩色 diff 视图；
 - **JSONL 落盘**：tool 历史记录附带 `file_diff` 字段，刷新/重开会话历史回放同样渲染；
 - **边界降级**：新旧文本任一超过 256KB 时跳过逐行 diff（`diff_skipped: "file_too_large"`）；diff 文本超过 20000 字符时截断（`diff_truncated: true`）；内容无变化时 `diff_skipped: "unchanged"`；
-- **content_hash**：`read_file` 返回解码后全文的 sha256 前 16 位。`edit_file` 可传 `expected_hash`，与当前内容不一致时返回 `FILE_MODIFIED_EXTERNALLY`，文件不写入；成功后的指纹按实际写入文本计算。`write_file` 覆盖模式返回最终指纹；追加大文件且无法可靠取得旧全文时返回 `null`，避免把本次追加内容的指纹误报为最终文件指纹。覆盖和编辑采用同目录临时文件、`fsync`、`os.replace`；追加保留追加写语义；
+- **content_hash**：`read_file` 返回行尾归一化（CRLF/CR→LF）后全文的 sha256 前 16 位（跨系统稳定）与 `eol_style`（CRLF/CR/LF/mixed/none）。`edit_file` 可传 `expected_hash`，与当前内容不一致时返回 `FILE_MODIFIED_EXTERNALLY`，文件不写入；成功后的指纹按实际写入文本计算。`write_file` 覆盖模式返回最终指纹；追加大文件且无法可靠取得旧全文时返回 `null`，避免把本次追加内容的指纹误报为最终文件指纹。覆盖和编辑采用同目录临时文件、`fsync`、`os.replace`；追加保留追加写语义；
 - **读取与搜索限额**：`read_file.content` 保存正文，`message` 仅摘要。空文件 `total_lines=0`；默认从 `start_line` 起读最多 200 行，`limit` 最大 2000。旧 `end_line` 仅兼容执行，不再向模型提供。预算不足时返回连续前段，按 `next_start_line` 续读；单行超长用 `next_char_offset`。`search_files` 只搜内容，`file_pattern` 筛选待搜文件；查路径用同时启用的 `list_files`。搜索默认字面文本，正则显式 `is_regex=true`；默认候选 3000 个、活动扫描 10 秒，预算不足标记 `scan_truncated`，计数只覆盖已扫描部分；按需扫描与可选忽略规则见本页工具补充说明。
 - **子任务块**：sub_agent 内部调用的文件工具同样在 tool_result 子事件中携带 `file_diff`，渲染行为一致。
 

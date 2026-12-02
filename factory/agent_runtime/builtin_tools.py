@@ -316,8 +316,32 @@ def _build_edit_model_result(path: Path, edits: list[dict[str, Any]], replacemen
 
 
 def _content_hash(text: str) -> str:
-    """内容指纹：解码后全文的 sha256 前 16 位。"""
-    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+    """内容指纹：行尾归一化（CRLF/CR→LF）后全文的 sha256 前 16 位。
+
+    只比较“内容”不比较“行尾”：同一文件在 LF/CRLF 系统间流转、或被外部
+    工具转换行尾后，expected_hash 仍能通过（与 edit_file 归一化匹配同口径）。
+    版本链去重用独立的字节敏感哈希（memory/file_history.py 内联实现），
+    不受本函数影响——行尾变化仍会追加版本，回退不丢精度。
+    """
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _detect_eol_style(text: str) -> str:
+    """检测文本换行风格：CRLF / CR / LF / mixed（混合）/ none（无换行）。"""
+    endings = set()
+    first = "\n"
+    for match in re.finditer(r"\r\n|\r|\n", text):
+        if not endings:
+            first = match.group()
+        endings.add(match.group())
+        if len(endings) == 3:
+            break
+    if not endings:
+        return "none"
+    if len(endings) > 1:
+        return "mixed"
+    return {"\r\n": "CRLF", "\r": "CR", "\n": "LF"}[first]
 
 
 def _decode_for_edit(data: bytes, encoding: str) -> tuple[str, str]:
@@ -519,6 +543,7 @@ def execute_write_file(tool_args: dict[str, Any]) -> dict[str, Any]:
         "diff_truncated": False, "diff_skipped": "file_too_large",
     }
     final_hash = _content_hash(new_text_for_diff) if (not append or old_text is not None) else None
+    eol_style = _detect_eol_style(new_text_for_diff) if (not append or old_text is not None) else None
     hash_note = f"，内容指纹 {final_hash}" if final_hash else ""
     return {
         "success": True,
@@ -536,6 +561,7 @@ def execute_write_file(tool_args: dict[str, Any]) -> dict[str, Any]:
         "chars_written": len(content),
         "encoding": encoding,
         "content_hash": final_hash,
+        "eol_style": eol_style,
         "_file_diff": file_diff,
         # V2 版本链入链数据：{path, display_path, old_text, new_text}
         # （消费点 chat_factory / sub_agent 摘取后调 record_change，再统一剥离）
@@ -612,14 +638,9 @@ def execute_edit_file(tool_args: dict[str, Any]) -> dict[str, Any]:
     current_hash = _content_hash(original)
     if expected_hash and expected_hash != current_hash:
         raise ValueError("FILE_MODIFIED_EXTERNALLY：文件内容与 expected_hash 不一致，原文件未修改；请重新 read_file")
-    line_endings = set()
-    eol = "\n"
-    for ending in re.finditer(r"\r\n|\r|\n", original):
-        if not line_endings:
-            eol = ending.group()
-        line_endings.add(ending.group())
-        if len(line_endings) == 3:
-            break
+    eol_style = _detect_eol_style(original)
+    first_eol = re.search(r"\r\n|\r|\n", original)
+    eol = first_eol.group() if first_eol else "\n"  # 写回回退：沿用文件首个换行
     written_text = original
     # 匹配在换行归一化文本上进行，写回时还原原文件的换行风格
     text = original.replace("\r\n", "\n").replace("\r", "\n")
@@ -676,7 +697,7 @@ def execute_edit_file(tool_args: dict[str, Any]) -> dict[str, Any]:
     file_diff = _build_file_diff(original_text, updated, path)
     if written_text != original:
         _atomic_write_text(path, written_text, used_encoding, expected_version=version_before)
-    style = "mixed" if len(line_endings) > 1 else {"\r\n": "CRLF", "\r": "CR", "\n": "LF"}[eol]
+    style = eol_style if eol_style != "none" else "LF"  # 无换行沿用旧口径报 LF
     diff_note = (
         f"，diff +{file_diff['lines_added']} -{file_diff['lines_removed']} 行"
         if not file_diff["diff_skipped"] and (file_diff["lines_added"] or file_diff["lines_removed"])
@@ -942,9 +963,9 @@ def _read_text_snapshot(path, encoding):
     line_count = sum(1 for _ in re.finditer(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]", text)) if small else 4097
     lines = tuple(_iter_text_lines(text)) if small and line_count <= 4096 else None
     weight = len(text) * 4 + (sum(len(line) * 4 + 64 for line in lines) if lines is not None else 0)
-    snapshot = (text, used_encoding, _content_hash(text), lines, weight)
+    snapshot = (text, used_encoding, _content_hash(text), lines, weight, _detect_eol_style(text))
     if lines is None:
-        indexed = text_index.store(key, text, used_encoding, snapshot[2], _iter_text_lines)
+        indexed = text_index.store(key, text, used_encoding, snapshot[2], _iter_text_lines, snapshot[5])
         if indexed is not None:
             return indexed
     if lines is not None and weight <= _READ_SNAPSHOT_CACHE_WEIGHT:
@@ -975,7 +996,7 @@ def execute_read_file(tool_args: dict[str, Any]) -> dict[str, Any]:
             "请缩小文件，或用命令按块查看"
         )
     encoding = string_arg(args, "encoding")
-    text, used_encoding, content_hash, cached_lines, _weight = _read_text_snapshot(path, encoding)
+    text, used_encoding, content_hash, cached_lines, _weight, eol_style = _read_text_snapshot(path, encoding)
     start = int_arg(args, "start_line", 1, minimum=1)
     limit = int_arg(args, "limit", 200, minimum=1, maximum=_READ_FILE_MAX_LINES)
     char_offset = int_arg(args, "char_offset", 0)
@@ -1007,7 +1028,7 @@ def execute_read_file(tool_args: dict[str, Any]) -> dict[str, Any]:
             "content": "", "path": _display_path(path), "encoding": used_encoding,
             "mode": "lines", "total_lines": 0, "range_start": 0,
             "range_end": 0, "truncated": False, "has_more": False,
-            "content_hash": content_hash,
+            "content_hash": content_hash, "eol_style": eol_style,
         }
     # end_line 仅为旧调用保留，不再暴露给模型；新调用统一使用 start_line + limit。
     if "end_line" in args:
@@ -1049,7 +1070,7 @@ def execute_read_file(tool_args: dict[str, Any]) -> dict[str, Any]:
             "next_char_offset": next_offset if next_offset < len(line_text) else None,
             "next_start_line": start + 1 if next_offset >= len(line_text) and start < total else None,
             "line_length": len(line_text),
-            "content_hash": content_hash,
+            "content_hash": content_hash, "eol_style": eol_style,
         }
     if char_offset != 0:
         raise ValueError("char_offset 只适用于单行超长的 char_chunk 模式")
@@ -1085,7 +1106,7 @@ def execute_read_file(tool_args: dict[str, Any]) -> dict[str, Any]:
         "has_more": last_line < total or char_limited,
         # 全文（非本次区间）的内容指纹：模型可在 edit_file 时以 expected_hash
         # 引用，用于检测读后文件被外部修改的竞态
-        "content_hash": content_hash,
+        "content_hash": content_hash, "eol_style": eol_style,
     }
     if last_line < total:
         result["next_start_line"] = last_line + 1

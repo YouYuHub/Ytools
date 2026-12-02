@@ -54,12 +54,12 @@ def get(key):
         return value
 
 
-def store(key, text, encoding, content_hash, lines):
+def store(key, text, encoding, content_hash, lines, eol_style=None):
     try:
         index = TextIndex(text, lines)
     except OverflowError:
         return None
-    value = (index, encoding, content_hash, None, len(index.offsets) * 8)
+    value = (index, encoding, content_hash, None, len(index.offsets) * 8, eol_style)
     with _lock:
         existing = _cache.get(key)
         if existing:

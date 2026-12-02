@@ -29,7 +29,7 @@
 ### 1.1 V1 已实现
 - 内置 `edit_file`：写回前生成 unified diff（归一化旧文本 vs 更新后文本），结果携带 `_file_diff` 顶级键；message 追加「diff +N -M 行」与「内容指纹 xxxx」；
 - 内置 `write_file`：写回前读旧内容（跳过二进制），覆盖 / 追加 / 新建三路径生成 diff；新建文件 diff 呈纯 `+` hunk；追加模式 diff 的 new_text = 旧内容 + 新内容；
-- `read_file` 返回 `content_hash`（全文指纹，可传给 `edit_file.expected_hash`）；
+- `read_file` 返回 `content_hash`（全文指纹，可传给 `edit_file.expected_hash`）与 `eol_style`（CRLF/CR/LF/mixed/none）；
 - 完整 `_file_diff` 不进模型上下文，仅随 SSE 事件与 JSONL 落盘分发；edit_file 另生成精简的模型结果，小型且非重复的 diff 可按需附带；
 - 前端工具块输出区渲染彩色 diff 视图（实时 + 历史回放 + 子任务块三挂点）；
 - `web_tools_server.py` 中同名文件工具已迁移到后端内置工具；外部 MCP 同名工具若仍由用户自行注册，则返回纯文本，前端回退普通渲染。
@@ -117,13 +117,13 @@ graph TD
 
 ### 3.3 `content_hash`
 
-- 生成：`_content_hash(text)` = 解码后全文 UTF-8 sha256 前 16 位 hex（`errors="replace"`）；
+- 生成：`_content_hash(text)` = 行尾归一化（CRLF/CR→LF）后全文 UTF-8 sha256 前 16 位 hex（`errors="replace"`）；只比较内容不比较行尾，跨系统（LF/CRLF）稳定；
 - 三个工具均返回：
   - `read_file`：**全文**（非本次读取区间）的指纹；三个 return 点（空文件早退 / lines 模式 / char_chunk 模式）都有；
   - `edit_file`：替换后全文的指纹；
   - `write_file`：最终写入内容的指纹（追加模式且无法可靠读取旧全文时为 null；覆盖空文件仍返回空文本指纹）；
 - message 同步附带「内容指纹 xxxx」便于用户/模型肉眼比对；
-- 当前用法：模型把 `read_file.content_hash` 作为 `edit_file.expected_hash` 传入；执行时与当前文件的全文指纹比对，不一致报 `FILE_MODIFIED_EXTERNALLY`，原文件保持不变。
+- 当前用法：模型把 `read_file.content_hash` 作为 `edit_file.expected_hash` 传入；执行时与当前文件的全文指纹比对（行尾归一化后比较，LF/CRLF 差异不触发），不一致报 `FILE_MODIFIED_EXTERNALLY`，原文件保持不变。
 
 ---
 
