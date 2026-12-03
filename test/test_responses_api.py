@@ -717,7 +717,8 @@ def test_worker_dispatch_preserves_omitted_sampling_parameters(journal, monkeypa
     monkeypatch.setattr(chat_factory, "_wait_worker_generation", AsyncMock())
     sent = []
     proxy = SimpleNamespace(bind_stream=lambda stream: None,
-                            start_generation=lambda payload: sent.append(payload) or True)
+                            start_generation=lambda payload, **kwargs: sent.append(payload) or True,
+                            generation_seq=lambda: 0)
     async def run():
         request = ChatLLMRequest(messages=[{"role": "user", "content": "q"}], max_output_tokens=1024,
                                  reasoning={"effort": "low"})

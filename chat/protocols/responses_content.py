@@ -220,48 +220,148 @@ def convert_messages(messages, session_id=None, *, delta=False, replay_config=No
     return items
 
 
-def _redact_native_blobs(node, counter):
-    """复制原生 items 并把不透明字节替换为短占位（返回副本，原对象不动）。
+# 原生条目类型（NATIVE_INPUT_FIELDS 的键集快照）：走值文本计数。
+_NATIVE_ITEM_TYPES = frozenset({"compaction", "reasoning", "message", "function_call", "function_call_output"})
+# 内容部件类型：input_text/output_text/text/summary_text 计 text；
+# refusal 计 refusal；input_image/input_file 按媒体规则计。
+_NATIVE_TEXT_PART_TYPES = frozenset({"input_text", "output_text", "text", "summary_text"})
 
-    服务商对媒体按固定费率计费、不对 base64 字节逐字符计 token，推理密文
-    长度更不代表渲染上下文——逐字节估算会把几 MB 的图片/密文算成数百万
-    token（实测 2MB 窗口被估成 52 万，43MB 请求实际仅计费 44.6 万）。
-    只处理结构化媒体字段；纯文本（含工具文本输出、arguments）原样保留，
-    真正的文本超窗仍会被预检拦下。
-    """
+_DEPS = None
+
+
+def _estimate_deps():
+    """估算依赖（惰性导入：chat_runtime 依赖 config，避免循环导入）。"""
+    global _DEPS
+    if _DEPS is None:
+        from factory.agent_runtime.chat_runtime import (
+            MULTIMODAL_PART_PLACEHOLDER_TOKENS, estimate_text_tokens)
+        from util.token_estimate import text_token_estimate
+        _DEPS = (MULTIMODAL_PART_PLACEHOLDER_TOKENS, estimate_text_tokens, text_token_estimate)
+    return _DEPS
+
+
+def _native_text(value):
+    """单个标量值计数；结构化小字段走 JSON 安全口径（防漏计）。"""
+    _placeholder, estimate_text_tokens, text_token_estimate = _estimate_deps()
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        return text_token_estimate(value)
+    if isinstance(value, (int, float, bool)):
+        return text_token_estimate(str(value))
+    return estimate_text_tokens(value)
+
+
+def _estimate_native_part_tokens(part):
+    """内容部件计数：只计值文本，媒体 data 按固定占位（与 chat 口径一致）。"""
+    placeholder, estimate_text_tokens, _text_estimate = _estimate_deps()
+    if not isinstance(part, dict):
+        return _native_text(part)
+    kind = part.get("type")
+    kind = kind if isinstance(kind, str) else ""
+    if kind in _NATIVE_TEXT_PART_TYPES:
+        total = _native_text(part.get("text"))
+        if part.get("annotations"):
+            total += estimate_text_tokens(part["annotations"])
+        return total
+    if kind == "refusal":
+        return _native_text(part.get("refusal"))
+    if kind == "input_image":
+        url = part.get("image_url")
+        total = placeholder if isinstance(url, str) and url.startswith("data:") else _native_text(url)
+        return total + _native_text(part.get("file_id"))
+    if kind == "input_file":
+        data = part.get("file_data")
+        total = placeholder if isinstance(data, str) and data.startswith("data:") else _native_text(data)
+        for key in ("file_id", "file_url", "filename"):
+            total += _native_text(part.get(key))
+        return total
+    # 未知部件：JSON 安全口径（宁可高估，不漏计）
+    return estimate_text_tokens(part)
+
+
+def _estimate_native_item_tokens(item):
+    """单条目计数：单条固定开销 + 值文本（与 estimate_message_tokens 同构）。"""
+    placeholder, _estimate_json, _text_estimate = _estimate_deps()
+    total = 4  # 与 chat 消息同口径的单条固定开销
+    kind = item.get("type")
+    kind = kind if isinstance(kind, str) else ""
+    if kind == "function_call":
+        total += _native_text(item.get("call_id"))
+        total += _native_text(item.get("name"))
+        total += _native_text(item.get("arguments"))
+        total += _native_text(item.get("id"))
+        total += _native_text(item.get("namespace"))
+        total += _native_text(item.get("status"))
+        return total
+    if kind == "function_call_output":
+        total += _native_text(item.get("call_id"))
+        output = item.get("output")
+        if isinstance(output, list):
+            for part in output:
+                total += _estimate_native_part_tokens(part)
+        else:
+            total += _native_text(output)
+        total += _native_text(item.get("status"))
+        return total
+    if kind in {"reasoning", "compaction"}:
+        # 推理密文长度不代表渲染上下文：按固定占位，不逐字节计
+        # （实测 43MB 请求实际仅计费 44.6 万，逐字节会虚高数十倍）。
+        if item.get("encrypted_content"):
+            total += placeholder
+        for key in ("summary", "content"):
+            value = item.get(key)
+            if isinstance(value, list):
+                for part in value:
+                    total += _estimate_native_part_tokens(part)
+            elif value:
+                total += _native_text(value)
+        return total
+    # message（含无 type 的 role+content 兼容形态）
+    total += _native_text(item.get("role"))
+    content = item.get("content")
+    if isinstance(content, list):
+        for part in content:
+            total += _estimate_native_part_tokens(part)
+    else:
+        total += _native_text(content)
+    total += _native_text(item.get("id"))
+    total += _native_text(item.get("status"))
+    return total
+
+
+def _estimate_native_node(node):
+    """递归入口：原生条目/部件按值计数，其余（工具定义等）沿用 JSON 口径。"""
+    _placeholder, estimate_text_tokens, text_token_estimate = _estimate_deps()
+    if node is None:
+        return 0
+    if isinstance(node, str):
+        return text_token_estimate(node)
+    if isinstance(node, (int, float, bool)):
+        return text_token_estimate(str(node))
+    if isinstance(node, (list, tuple)):
+        return sum(_estimate_native_node(value) for value in node)
     if isinstance(node, dict):
         kind = node.get("type")
         kind = kind if isinstance(kind, str) else ""
-        redacted = {}
-        for key, value in node.items():
-            if (kind == "input_image" and key == "image_url"
-                    and isinstance(value, str) and value.startswith("data:")):
-                counter[0] += 1
-                redacted[key] = "<redacted-image>"
-            elif (kind == "input_file" and key == "file_data"
-                    and isinstance(value, str) and value.startswith("data:")):
-                counter[0] += 1
-                redacted[key] = "<redacted-file>"
-            elif (kind in {"reasoning", "compaction"} and key == "encrypted_content"
-                    and isinstance(value, str)):
-                counter[0] += 1
-                redacted[key] = "<redacted-cipher>"
-            else:
-                redacted[key] = _redact_native_blobs(value, counter)
-        return redacted
-    if isinstance(node, list):
-        return [_redact_native_blobs(item, counter) for item in node]
-    return node
+        if kind in _NATIVE_ITEM_TYPES or ("role" in node and "content" in node):
+            return _estimate_native_item_tokens(node)
+        if kind in _NATIVE_TEXT_PART_TYPES or kind in {"refusal", "input_image", "input_file"}:
+            return _estimate_native_part_tokens(node)
+        # 工具定义等非原生结构：JSON 口径（与 chat 路径 estimate_tool_definition_tokens 一致）
+        return estimate_text_tokens(node)
+    return text_token_estimate(str(node))
 
 
 def estimate_native_tokens(value):
-    """原生 Responses items 的窗口估算：媒体/密文按固定占位，其余按文本。
+    """原生 Responses 上下文的窗口估算：值文本 + 单条固定开销。
 
-    占位口径与 chat 路径 MULTIMODAL_PART_PLACEHOLDER_TOKENS 一致（单源复用）。
-    供 _precheck / remote_compaction_needed 使用，替代裸 estimate_text_tokens。
+    与 chat 路径 estimate_message_tokens 同构：只计值文本与小标识字段，
+    不计 JSON 键名/括号/引号等结构符号——此前 json.dumps 整窗序列化会把
+    结构符号也算成 token（270k 量级虚高数千），在“压缩阈值 < 显示值 <
+    模型窗口”的死区内误报超窗（压缩不触发、P1 放行、预检拦截）。
+    媒体 data / 推理密文按 MULTIMODAL_PART_PLACEHOLDER_TOKENS 固定占位
+    （单源复用）；未知结构回退 JSON 口径（宁可高估）。原对象只读不改。
+    供 _precheck / remote_compaction_needed 使用。
     """
-    from factory.agent_runtime.chat_runtime import (
-        MULTIMODAL_PART_PLACEHOLDER_TOKENS, estimate_text_tokens)
-    counter = [0]
-    redacted = _redact_native_blobs(value, counter)
-    return estimate_text_tokens(redacted) + counter[0] * MULTIMODAL_PART_PLACEHOLDER_TOKENS
+    return _estimate_native_node(value)

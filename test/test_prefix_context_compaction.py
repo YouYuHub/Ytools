@@ -113,6 +113,93 @@ def test_forced_compaction_only_covers_visible_prefix_and_preserves_global_summa
     asyncio.run(run())
 
 
+def test_tail_regen_prefix_compaction_promotes_global_summary(environment):
+    """末轮重发：前缀即全量已提交历史，压缩成果同步推进全局游标。
+
+    回归：末轮重发任务内压缩 257k→10k 后状态栏纹丝不动——成果只写了
+    任务内临时槽，全局摘要停在旧游标，下次发送从头再压。
+    """
+    async def run():
+        manager = await chat_memory.get_chat_memory_manager("prefix-promote-tail")
+        await seed(manager)
+        await manager.update_context_summary({"source_round_count": 1, "summary": "第一轮摘要"})
+        manager.set_target_round(3)  # 末轮：目标之后无已提交轮次
+        view = manager.get_context_compaction_view()
+        assert view is not manager
+        assert (await view.get_context_summary())["summary"] == "第一轮摘要"  # 合并基复用
+        await view.update_context_summary({"source_round_count": 2, "summary": "前两轮摘要"})
+        promoted = await manager.get_context_summary()
+        assert promoted["summary"] == "前两轮摘要"  # 全局已推进
+        assert promoted["source_round_count"] == 2
+        manager.set_target_round(None)
+        stats = await manager.get_context_token_stats()
+        assert stats["rounds"]["summarized"] == 2
+    asyncio.run(run())
+
+
+def test_mid_regen_prefix_compaction_keeps_global_summary(environment):
+    """中间轮重发：目标之后仍有轮次，全局摘要不动（仅任务内有效）。"""
+    async def run():
+        manager = await chat_memory.get_chat_memory_manager("prefix-promote-mid")
+        await seed(manager)
+        await manager.add_chat_history({"role": "user", "content": "问题4"})
+        await manager.add_chat_history({"role": "assistant", "content": "第四轮"})
+        await manager.add_chat_history({"role": "assistant", "done": "[DONE]"})
+        await manager.update_context_summary({"source_round_count": 1, "summary": "第一轮摘要"})
+        manager.set_target_round(3)  # 中间轮：之后还有第 4 轮
+        view = manager.get_context_compaction_view()
+        await view.update_context_summary({"source_round_count": 2, "summary": "前缀摘要"})
+        kept = await manager.get_context_summary()
+        assert kept["summary"] == "第一轮摘要"
+        assert kept["source_round_count"] == 1
+        assert manager._prefix_context_summary[0] == 3  # 任务内槽照常写入
+    asyncio.run(run())
+
+
+def test_insert_prefix_compaction_keeps_global_summary(environment):
+    """插入模式改轮次编号：前缀摘要不提升全局。"""
+    async def run():
+        manager = await chat_memory.get_chat_memory_manager("prefix-promote-insert")
+        await seed(manager)
+        await manager.update_context_summary({"source_round_count": 1, "summary": "第一轮摘要"})
+        manager.set_insert_round(2)
+        view = manager.get_context_compaction_view()
+        await view.update_context_summary({"source_round_count": 2, "summary": "前缀摘要"})
+        kept = await manager.get_context_summary()
+        assert kept["summary"] == "第一轮摘要"
+        assert kept["source_round_count"] == 1
+    asyncio.run(run())
+
+
+def test_tail_regen_forced_compaction_promotes_through_compact_path(environment, monkeypatch):
+    """走完整压缩链路：末轮重发强制压缩后全局游标推进且事件仍标注前缀轮数。"""
+    settings = compact.ContextCompactionSettings(trigger_ratio=.8, summary_budget_ratio=.15,
+        oversized_reject_factor=1.5, max_oversized_rejections=3, target_tokens=3000)
+    monkeypatch.setattr(compact, "resolve_effective_window", lambda settings=None: 20000)
+    monkeypatch.setattr(compact, "_resolve_compaction_source_budget", lambda *args: 18000)
+
+    async def summarize(source, *args, **kwargs):
+        return compact.SummaryBuildResult("前两轮任务摘要", False, False)
+
+    monkeypatch.setattr(compact, "summarize_context_text", summarize)
+
+    async def run():
+        manager = await chat_memory.get_chat_memory_manager("prefix-promote-path")
+        await seed(manager)
+        await manager.update_context_summary({"source_round_count": 1, "summary": "第一轮摘要"})
+        manager.set_target_round(3)
+        events = []
+        async def emit(payload): events.append(payload)
+        req = ChatLLMRequest(session_id=manager.session_id, messages=[{"role": "user", "content": "新问题"}])
+        await compact.compact_session_history_if_needed(manager, req, settings=settings,
+            budget_tokens=3000, enforce=True, force_all=True, trigger_reason="task", event_emitter=emit)
+        assert (await manager.get_context_summary())["source_round_count"] == 2
+        assert all(e["history_prefix_rounds"] == 2 for e in events)
+        manager.set_target_round(None)
+        assert (await manager.get_context_token_stats())["rounds"]["summarized"] == 2
+    asyncio.run(run())
+
+
 def test_prefix_summary_absorbs_edited_raw_overrides_without_reintroducing_them(environment, monkeypatch):
     async def run():
         manager = await chat_memory.get_chat_memory_manager("prefix-edited-raw")

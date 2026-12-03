@@ -1250,7 +1250,13 @@ def _delete_path_with_retry(path: Path, *, recursive: bool = False, attempts: in
 
 
 class _HistoryPrefixCompactionView:
-    """编辑/插入任务的压缩视图：只读取允许的历史，摘要仅在本任务内生效。"""
+    """编辑/插入任务的压缩视图：只读取允许的历史。
+
+    摘要默认仅在本任务内生效（_prefix_context_summary 槽）；唯一例外是
+    末轮原地重发：前缀即全量已提交历史，提升为全局摘要安全无损（目标轮
+    本就要被替换），此时同步推进全局游标——否则一次 257k→10k 的压缩
+    成果只活在任务内，状态栏不降、下次发送从头再压。
+    """
 
     def __init__(self, manager, cutoff: int):
         self.manager = manager
@@ -1278,10 +1284,57 @@ class _HistoryPrefixCompactionView:
         return summary if 0 < count < self.cutoff else None
 
     async def update_context_summary(self, summary):
-        self.manager._prefix_context_summary = (
-            self.cutoff, _normalize_context_summary(copy.deepcopy(summary)),
-        )
+        normalized = _normalize_context_summary(copy.deepcopy(summary))
+        self.manager._prefix_context_summary = (self.cutoff, normalized)
+        # 末轮重发提升：任一条件不满足即保持任务内有效，不抛错。
+        try:
+            if self._promotion_allowed(normalized):
+                await self.manager.update_context_summary(copy.deepcopy(normalized))
+        except Exception as exc:
+            logger.warning(f"前缀摘要提升全局失败（任务内继续有效）: {exc}")
         return "任务历史摘要已更新"
+
+    def _promotion_allowed(self, normalized) -> bool:
+        """末轮重发的前缀摘要是否可同步推进全局游标。
+
+        全部满足才提升：1) 原地重发（插入改编号，不提升）；2) 末轮
+        （目标之后无已提交轮次，中间轮重发不提升）；3) 旧全局摘要被
+        复用为合并基（与 get_context_summary 同口径：0<旧游标<cutoff
+        且无 raw 覆盖丢弃），丢弃重建路径不提升（防覆盖范围回退）；
+        4) 新覆盖严格扩展（防同值空写）。
+        """
+        manager = self.manager
+        target = manager._target_round_number
+        if target is None or manager._insert_round_number is not None:
+            return False
+        if self.cutoff != target:
+            return False
+        try:
+            meta, entries = manager._load_for_read()
+        except Exception:
+            return False
+        committed = sum(
+            1 for row in entries
+            if isinstance(row, dict) and row.get("event") == "chat_round"
+        )
+        if target < committed:
+            return False
+        old = _normalize_context_summary(meta.get("context_summary"))
+        try:
+            old_count = int((old or {}).get("source_round_count", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        if not (0 < old_count < self.cutoff):
+            return False
+        if _normalize_context_summary_raw_rounds(
+            meta.get("context_summary_raw_rounds"), old_count
+        ):
+            return False
+        try:
+            new_count = int((normalized or {}).get("source_round_count", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        return new_count > old_count
 
 
 class ChatMemoryManager:

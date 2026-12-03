@@ -232,8 +232,10 @@ def _precheck(payload, state, config):
     maximum = config.get("maxInputTokens") or config.get("max_input_tokens")
     if not maximum:
         return
+    maximum = int(maximum)
     # For a chained request, input alone is not the rendered context.
     estimated = None
+    detail = ""
     if payload.get("previous_response_id") and state.get("head_record_id"):
         head = responses_store.load_record(state["session_id"], {
             "protocol": "responses", "record_id": state["head_record_id"]})
@@ -243,19 +245,27 @@ def _precheck(payload, state, config):
             if usage.get("input_tokens") is not None:
                 # Remote usage includes hidden reasoning. Ciphertext length does
                 # not measure its rendered context; never tokenize opaque bytes.
-                estimated = int(usage["input_tokens"]) + int(usage.get("output_tokens") or 0)
-                estimated += estimate_native_tokens([payload.get("input"), payload.get("instructions"), payload.get("tools")])
+                remote = int(usage["input_tokens"]) + int(usage.get("output_tokens") or 0)
+                delta = estimate_native_tokens(
+                    [payload.get("input"), payload.get("instructions"), payload.get("tools")])
+                estimated = remote + delta
+                detail = f"远端已用 {remote}、本次增量 {delta}"
     else:
         window = payload.get("input") or []
         if not any(item.get("type") in {"reasoning", "compaction"} for item in window):
-            # 媒体感知估算：图片/文件 base64 与推理密文按固定占位，不逐字节计
-            # token——否则压缩后（推理项被摘要掉、skip 失效）几 MB 的视频帧图片
-            # 会被估成数百万 token 而误报超窗、中断任务（裸估算已移入估算器）。
-            estimated = estimate_native_tokens([window, payload.get("instructions"), payload.get("tools")])
+            # 全量本地窗口：估算器只计值文本（与展示/压缩的 chat 口径同构），
+            # 不计 JSON 结构符号——否则 270k 量级虚高数千，在死区内误报超窗。
+            window_tokens = estimate_native_tokens(window)
+            instructions_tokens = estimate_native_tokens(payload.get("instructions"))
+            tools_tokens = estimate_native_tokens(payload.get("tools"))
+            estimated = window_tokens + instructions_tokens + tools_tokens
+            detail = f"窗口 {window_tokens}、指引 {instructions_tokens}、工具 {tools_tokens}"
     if estimated is not None:
-        if estimated >= int(maximum):
-            raise ResponsesProtocolError("Responses 远端上下文预估超出模型窗口，请压缩或重新同步")
-        payload["max_output_tokens"] = min(payload["max_output_tokens"], int(maximum) - estimated)
+        if estimated >= maximum:
+            raise ResponsesProtocolError(
+                f"Responses 上下文预估 {estimated} tokens 超出模型窗口 {maximum} tokens"
+                f"（{detail}），请压缩或重新同步")
+        payload["max_output_tokens"] = min(payload["max_output_tokens"], maximum - estimated)
 
 
 def _prepare(request, config, stream):
