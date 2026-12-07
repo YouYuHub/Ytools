@@ -1059,3 +1059,109 @@ def test_diff_stats_truncated_counts_full_lines(workdir):
     assert len(info["diff"]) <= 20000 + 200, "截断文本受上限约束"
     assert info["lines_added"] == 3000 and info["lines_removed"] == 3000
     assert info["diff_skipped"] == ""
+
+
+# ---------------- 净变化口径（transient 剔除 / 加载前后数字一致 / 内容基缓存） ----------------
+
+def _delete_in_round(target: Path, old: str, rnd: int = 1):
+    """模拟本轮删除已跟踪文件（模型终端删除后 resync 补记等价路径）。"""
+    target.unlink(missing_ok=True)
+    return store.record_change(
+        SESSION, path=str(target), display_path=str(target),
+        old_text=old, new_text="", tool="edit_file", round_number=rnd,
+        old_exists=True, new_exists=False,
+    )
+
+
+def test_round_diff_transient_create_then_delete_excluded(workdir):
+    """本轮新建又删除的临时文件：从 round_diff 与 rounds_touched 双双剔除，
+    加载前头部文件数 == 加载后实际文件数（不再 3→1 跳变）。"""
+    proj = workdir["target"].parent
+    keep = proj / "keep.py"
+    tmp1, tmp2 = proj / "tmp1.py", proj / "tmp2.py"
+    _record(keep, "", "keep = 1\n", rnd=1)
+    _record(tmp1, "", "tmp1 = 1\n", rnd=1)
+    _record(tmp2, "", "tmp2 = 1\n", rnd=1)
+    _delete_in_round(tmp1, "tmp1 = 1\n", rnd=1)
+    _delete_in_round(tmp2, "tmp2 = 1\n", rnd=1)
+    result = store.round_diff(SESSION, 1)
+    assert [f["display_path"] for f in result["files"]] == [str(keep)]
+    assert result["stats"]["files"] == 1
+    assert result["files"][0]["action"] == "add"
+    touched = store.rounds_touched(SESSION)["rounds"]
+    assert [r["files"] for r in touched] == [1], "索引同样剔除 transient，与 diff 一致"
+
+
+def test_round_diff_preexisting_delete_kept_as_delete(workdir):
+    """本轮删除的是本轮之前就存在的文件：净删除，必须保留并标 delete（非 transient）。"""
+    target = workdir["target"]  # 基线内容 a=1/b=2/c=3，本轮首触即删除
+    _delete_in_round(target, "a = 1\nb = 2\nc = 3\n", rnd=1)
+    result = store.round_diff(SESSION, 1)
+    assert result["stats"]["files"] == 1
+    assert result["files"][0]["action"] == "delete"
+    assert result["files"][0]["lines_removed"] == 3
+    assert store.rounds_touched(SESSION)["rounds"][0]["files"] == 1
+
+
+def test_round_diff_unchanged_fast_path_no_snapshot_read(workdir):
+    """改回型文件走 hash 快速通道：保留 unchanged 条目，且不读快照、不跑 difflib。"""
+    target = workdir["target"]
+    _record(target, "a = 1\nb = 2\nc = 3\n", "a = 99\nb = 2\nc = 3\n", rnd=1)
+    _record(target, "a = 99\nb = 2\nc = 3\n", "a = 1\nb = 2\nc = 3\n", rnd=1)
+    read_calls = []
+    orig_read = store._read_version
+    orig_diff = store._diff_stats
+    store._read_version = lambda *a, **k: read_calls.append(1) or orig_read(*a, **k)
+    diff_calls = []
+    store._diff_stats = lambda *a, **k: diff_calls.append(1) or orig_diff(*a, **k)
+    try:
+        store._round_diff_cache.clear()
+        result = store.round_diff(SESSION, 1)
+    finally:
+        store._read_version = orig_read
+        store._diff_stats = orig_diff
+    assert result["files"][0]["diff_skipped"] == "unchanged"
+    assert result["files"][0]["lines_added"] == 0 and result["files"][0]["lines_removed"] == 0
+    assert not read_calls, "unchanged 快速通道不应读任何快照"
+    assert not diff_calls, "unchanged 快速通道不应跑 difflib"
+
+
+def test_round_diff_cache_survives_disk_stat_touch(workdir):
+    """disk_stat 触碰（终端命令后外部补记扫描，只刷 mtime 不改版本）不应误失效缓存。"""
+    import os
+    proj = workdir["target"].parent
+    a_file = proj / "a.py"
+    _record(a_file, "", "a = 1\n", rnd=1)
+    first = store.round_diff(SESSION, 1)
+    # 触碰 meta mtime（不改版本内容）——旧实现会因此整轮重算
+    key = store.file_key(str(a_file))
+    meta_path = store._root_dir(SESSION) / key / "meta.json"
+    st = meta_path.stat()
+    os.utime(meta_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+    second = store.round_diff(SESSION, 1)
+    assert second is first, "内容基指纹：仅 mtime 变化应仍命中缓存"
+    # 真实追加版本 → 必失配重算
+    _record(a_file, "a = 1\n", "a = 1\na = 2\n", rnd=1)
+    third = store.round_diff(SESSION, 1)
+    assert third is not first
+
+
+def test_rounds_index_version_upgrade_rebuilds(workdir):
+    """旧口径 rounds.json（无 version 字段）首次读取即失效重建，剔除 transient。"""
+    proj = workdir["target"].parent
+    keep, tmp = proj / "keep.py", proj / "tmp.py"
+    _record(keep, "", "keep = 1\n", rnd=1)
+    _record(tmp, "", "tmp = 1\n", rnd=1)
+    _delete_in_round(tmp, "tmp = 1\n", rnd=1)
+    # 人为回退成旧口径索引（删掉 version 字段，by_key 含 transient 文件）
+    rounds_path = store._root_dir(SESSION) / "rounds.json"
+    data = json.loads(rounds_path.read_text(encoding="utf-8"))
+    data.pop("version", None)
+    data["by_key"][store.file_key(str(tmp))] = {"1": 2}  # 旧口径会保留临时文件
+    rounds_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    store._round_diff_cache.clear()
+    result = store.round_diff(SESSION, 1)
+    assert [f["display_path"] for f in result["files"]] == [str(keep)]
+    rebuilt = json.loads(rounds_path.read_text(encoding="utf-8"))
+    assert rebuilt.get("version") == store._ROUNDS_INDEX_VERSION
+    assert store.file_key(str(tmp)) not in rebuilt["by_key"]

@@ -122,6 +122,41 @@ test('administrator create form sends role and explicit trusted confirmation', a
   assert.equal(payload.username, 'another-admin'); assert.equal(payload.role, 'admin'); assert.equal(payload.trusted, true);
   assert.equal(form.elements.password.value, ''); dom.window.close();
 });
+test('administrator role hierarchy disables management of peer admins but root can manage them', async t => {
+  const managed = [
+    { id:'root-id', username:'root-user', name:'Root', role:'root', enabled:true, mfa_enabled:true },
+    { id:'peer-id', username:'peer-admin', name:'Peer', role:'admin', enabled:true, mfa_enabled:true },
+    { id:'member-id', username:'member', name:'Member', role:'member', enabled:true, mfa_enabled:true },
+  ];
+  const ordinary = setup(false, true, 'admin', '', managed); t.after(()=>ordinary.dom.window.close()); await settle();
+  let rows = [...ordinary.w.document.querySelectorAll('#users tr')];
+  assert.equal(rows[0].querySelector('td:nth-child(2)').textContent, '最高管理员');
+  assert.equal(rows[0].querySelectorAll('button')[2].disabled, true);
+  assert.equal(rows[1].querySelectorAll('button')[2].disabled, true);
+  assert.equal(rows[2].querySelectorAll('button')[2].disabled, false);
+  assert.equal(rows[1].querySelectorAll('button')[0].disabled, true);
+  const rootManaged = [{...managed[0], id:'admin-id'}, managed[1], managed[2]];
+  const root = setup(false, true, 'root', '', rootManaged); t.after(()=>root.dom.window.close()); await settle();
+  rows = [...root.w.document.querySelectorAll('#users tr')];
+  assert.equal(rows[0].querySelectorAll('button')[2].disabled, true); // root 自己走注销入口
+  assert.equal(rows[1].querySelectorAll('button')[2].disabled, false);
+  assert.equal(rows[2].querySelectorAll('button')[0].disabled, false);
+});
+
+test('account self deletion requires explicit ack and confirmation before sending password proof', async t => {
+  const {dom,w,calls}=setup(false); t.after(()=>dom.window.close()); await settle();
+  const form=w.document.getElementById('deleteAccountForm');
+  form.elements.password.value='fixture-password'; form.elements.code.value='123456';
+  w.confirm=()=>false;
+  form.dispatchEvent(new w.Event('submit',{cancelable:true})); await settle();
+  assert.equal(calls.filter(call=>call.url==='/user/account').length,0);
+  w.confirm=()=>true;
+  form.dispatchEvent(new w.Event('submit',{cancelable:true})); await settle();
+  const deletion=calls.find(call=>call.url==='/user/account'); assert.ok(deletion);
+  assert.equal(deletion.options.method,'DELETE');
+  assert.deepEqual(JSON.parse(deletion.options.body),{password:'fixture-password',code:'123456',confirm:true});
+});
+
 test('member account page enrolls by QR, uses the submit button, and clears secrets', async () => {
   const { dom, w, calls } = setup(false, false, 'member'); await settle();
   const form = w.document.getElementById('mfaSetupForm');

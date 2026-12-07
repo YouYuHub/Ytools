@@ -81,7 +81,7 @@ def test_member_rename_keeps_id_data_limits_and_password_but_revokes_all_logins(
 @pytest.mark.parametrize("role", ["admin", "operator"])
 def test_privileged_accounts_require_enrolled_mfa_even_with_local_mfa_disabled(accounts, role):
     store, admin, _, _ = accounts
-    user = admin if role == "admin" else store.create_user("operator", PASSWORD, role, actor=admin["id"])
+    user = store.create_user("second-" + role, PASSWORD, role, actor=admin["id"])
     with store.database(True) as db:
         db.execute("UPDATE users SET must_change=0")
     principal, cookie = login(store, user)
@@ -92,7 +92,10 @@ def test_privileged_accounts_require_enrolled_mfa_even_with_local_mfa_disabled(a
 
 
 def test_admin_can_rename_admin_without_losing_role_or_rebinding_mfa(accounts):
-    store, admin, _, now = accounts
+    store, root, _, now = accounts
+    admin = store.create_user("second-admin", PASSWORD, "admin", actor=root["id"])
+    with store.database(True) as db:
+        db.execute("UPDATE users SET must_change=0 WHERE id=?", (admin["id"],))
     secret = enroll(store, admin)
     principal, _ = login(store, admin, secret)
     with store.database() as db:
@@ -107,7 +110,7 @@ def test_admin_can_rename_admin_without_losing_role_or_rebinding_mfa(accounts):
     verified = store.authenticate(store.verify_mfa(pending, pyotp.TOTP(secret).at(now + 30)))
     assert verified.admin and verified.user_id == admin["id"] and verified.username == "new-admin"
     with pytest.raises(ValueError, match="保留"):
-        store.create_user("ADMIN", PASSWORD, actor=admin["id"])
+        store.create_user("second-admin", PASSWORD, actor=admin["id"])
 
 
 def test_enrolled_member_also_requires_fresh_factor_and_replay_is_rejected(accounts):
@@ -134,14 +137,14 @@ def test_second_authenticator_and_recovery_codes_are_supported(accounts):
 
 
 def test_recovery_proof_is_consumed_once_and_pending_enrollment_is_cancelled(accounts):
-    store, admin, _, now = accounts
-    secret = enroll(store, admin)
-    principal, _ = login(store, admin, secret)
+    store, _, member, now = accounts
+    secret = enroll(store, member)
+    principal, _ = login(store, member, secret)
     recovery = "a" * 24
     with store.database(True) as db:
-        db.execute("INSERT INTO recovery_codes VALUES(?,?)", (admin["id"], crypto.digest(recovery)))
+        db.execute("INSERT INTO recovery_codes VALUES(?,?)", (member["id"], crypto.digest(recovery)))
         db.execute("INSERT INTO mfa_changes VALUES(?,?,?,?,?,?,?,?)",
-                   ("e" * 32, admin["id"], principal.login_id, "add", "fixture", store.encrypt(secret), now + 300, 0))
+                   ("e" * 32, member["id"], principal.login_id, "add", "fixture", store.encrypt(secret), now + 300, 0))
     usernames.change(store, principal, "with-recovery", PASSWORD, recovery)
     with store.database() as db:
         assert db.execute("SELECT count(*) FROM recovery_codes").fetchone()[0] == 0

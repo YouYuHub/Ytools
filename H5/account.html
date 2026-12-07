@@ -1,8 +1,8 @@
 <!doctype html><html lang="zh-CN" data-ytools-auth-required><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>账号管理 · Ytools</title>
 <script src="js/security_client.js?v=342454f47075"></script><script src="js/account_panel_client.js?v=99cb9485f910"></script>
-<script src="js/account_preferences.js?v=a38427b7f423"></script><script src="js/theme.js?v=56818aca26c4"></script><link rel="stylesheet" href="css/login.css?v=ad5cc55d3a41"><link rel="stylesheet" href="css/account_theme.css?v=447c9546bd9e">
-<script defer src="js/vendor/qrcode-generator/qrcode.js?v=79ec86f82856"></script><script defer src="js/mfa_enrollment.js?v=7eda3c2637bb"></script><script defer src="js/recovery_codes.js?v=130ced416f92"></script><script defer src="js/mfa_management.js?v=27b205020e26"></script><script defer src="js/username_management.js?v=c077853bbec0"></script><script defer src="js/account.js?v=20ecb749dbf9"></script>
+<script src="js/account_preferences.js?v=a38427b7f423"></script><script src="js/theme.js?v=56818aca26c4"></script><link rel="stylesheet" href="css/login.css?v=ad5cc55d3a41"><link rel="stylesheet" href="css/account_theme.css?v=f78938c1ab9e">
+<script defer src="js/vendor/qrcode-generator/qrcode.js?v=79ec86f82856"></script><script defer src="js/mfa_enrollment.js?v=7eda3c2637bb"></script><script defer src="js/recovery_codes.js?v=130ced416f92"></script><script defer src="js/mfa_management.js?v=27b205020e26"></script><script defer src="js/username_management.js?v=052f176864ec"></script><script defer src="js/account.js?v=c15303275fa9"></script>
 <script defer src="js/select_menu.js?v=6a5daba7f4f7"></script>
 <link rel="stylesheet" href="css/select_menu_auth.css?v=e46014a08a64">
 </head><body class="auth-page"><main class="account-shell">
@@ -32,12 +32,15 @@
 <section><h2>近期身份验证</h2><form id="reauthForm" class="grid"><label>密码<input name="password" type="password" autocomplete="current-password" required></label><label>验证码或恢复码<input name="code" autocomplete="one-time-code" maxlength="64"></label><div><button class="primary">验证身份</button></div></form><small>管理账号、改密等敏感操作需要近期验证；验证码不能重复使用。</small></section>
 <section id="mfaSetup" hidden><h2>启用双重验证</h2><p>支持 Google Authenticator 和 Microsoft Authenticator，任选一种即可。</p><form id="mfaSetupForm"><label id="mfaPasswordLabel">当前密码<input name="password" type="password" autocomplete="current-password" required></label><div id="mfaEnrollment" hidden></div><label id="mfaCodeLabel" hidden>验证器中的 6 位动态码<input name="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6"></label><button id="mfaSetupButton" type="submit">生成验证二维码</button></form><div id="mfaRecovery" hidden><p>请保存恢复码，仅本次显示。每个恢复码只能使用一次。</p><pre id="mfaCodes"></pre><button id="mfaCodesDownload" type="button">下载恢复码</button><button id="mfaCodesSaved">已保存，清除显示</button></div></section>
 <section><h2>登录设备与额度</h2><p id="usage"></p><div id="devices"></div><button id="logoutAll">退出全部设备</button></section>
+<section id="dangerZone"><h2 class="danger-text">注销账号</h2><p>永久删除当前账号。你的<strong>全部会话聊天记录、上传文件、文件版本链、任务模板</strong>将被物理删除，<strong class="danger-text">不可恢复</strong>。此操作会退出所有设备并停止运行中的任务。</p>
+<form id="deleteAccountForm"><label>当前密码<input name="password" type="password" autocomplete="current-password" required></label><label>验证码或恢复码（已启用双重验证时必填）<input name="code" autocomplete="one-time-code" maxlength="64"></label>
+<label class="check"><input name="ack" type="checkbox" required>我已知悉：账号及上述全部数据将被永久删除，无法找回</label><button class="danger" type="submit">永久注销账号</button></form></section>
 <section id="adminUsers" hidden><h2>用户管理</h2><div class="table-scroll"><table><thead><tr><th>账号</th><th>角色</th><th>状态</th><th>双重验证</th><th>操作</th></tr></thead><tbody id="users"></tbody></table></div>
 <h3>创建账号</h3><form id="createForm"><div class="grid"><label>用户名<input name="username" required maxlength="64" autocomplete="off"></label><label>显示名<input name="name" maxlength="32"></label><label>初始密码<input name="password" type="password" minlength="15" maxlength="128" autocomplete="new-password" required></label><label>角色<select name="role"><option value="member">普通成员（默认无主机执行）</option><option value="operator">可信操作员</option><option value="admin">管理员</option></select></label></div>
 <label class="check"><input name="trusted" type="checkbox">我确认管理员或操作员属于可信的实例操作者</label><button class="primary">创建账号</button></form></section>
 <section id="adminAudit" hidden><h2>近期安全审计</h2><pre id="audit"></pre></section>
 <dialog id="editUser"><form id="editUserForm"><h2 id="editUserTitle">管理账号</h2>
-<label>角色<select name="role"><option value="member">普通成员</option><option value="operator">可信操作员</option><option value="admin">管理员</option></select></label>
+<label>角色<select name="role"><option value="member">普通成员</option><option value="operator">可信操作员</option><option value="admin">管理员</option><option value="root" disabled>最高管理员（不可变更）</option></select></label>
 <label class="check"><input name="trusted" type="checkbox">确认管理员/操作员属于可信实例操作者</label>
 <label>每日模型请求次数（UTC，0 为不限）<input type="number" name="daily_calls" min="0" max="1000000" required></label>
 <label>每日模型 token 额度（0 为不限）<input type="number" name="daily_tokens" min="0" max="1000000000000" required></label>

@@ -115,6 +115,16 @@ class ChatSession(Payload):
     session_id: str = Field(min_length=1, max_length=256)
 
 
+class DeleteAccount(Payload):
+    password: str = Field(min_length=1, max_length=128)
+    code: str = Field(default="", max_length=64)
+    confirm: StrictBool = False
+
+
+class ConfirmDelete(Payload):
+    confirm: StrictBool = False
+
+
 class PreferencesPatch(Payload):
     ui: dict
     only_if_unset: StrictBool = False
@@ -329,6 +339,44 @@ async def password(payload: NewPassword):
 async def users():
     value = require_admin()
     return {"users": await asyncio.to_thread(value.store.users)}
+
+
+@router.delete("/user/account")
+async def delete_own_account(payload: DeleteAccount):
+    """自助注销：当前密码 + （已设 MFA 时）动态码或恢复码 + 明确确认。物理删除全部数据。"""
+    from memory.identity_store import Denied
+    from security.revocation import stop_known_jobs
+    from security.account_deletion import purge_account_disk
+    value = principal()
+    try:
+        session_ids = await asyncio.to_thread(value.store.delete_user, value.user_id, value.user_id,
+                                              password=payload.password, code=payload.code, confirm=payload.confirm)
+    except Denied as error:
+        raise HTTPException(403, str(error)) from error
+    jobs = await stop_known_jobs(value.store, value.user_id)
+    disk = await asyncio.to_thread(purge_account_disk, value.user_id, session_ids)
+    response = JSONResponse({"ok": True, "deleted": True, "jobs": jobs, "disk": disk})
+    response.delete_cookie(value.store.settings.cookie_name, path="/", secure=value.store.settings.production,
+                           httponly=True, samesite="lax")
+    return response
+
+
+@router.delete("/admin/users/{identifier}")
+async def delete_user(identifier: str, payload: ConfirmDelete):
+    """管理员删除账户：近期 MFA 验证 + 明确确认。物理删除该用户全部数据。"""
+    from memory.identity_store import Denied
+    from security.revocation import stop_known_jobs
+    from security.account_deletion import purge_account_disk
+    value = recent_admin()
+    if identifier == value.user_id:
+        raise HTTPException(400, "注销当前账户请使用「注销账号」入口并验证当前密码")
+    try:
+        session_ids = await asyncio.to_thread(value.store.delete_user, value.user_id, identifier, confirm=payload.confirm)
+    except Denied as error:
+        raise HTTPException(403, str(error)) from error
+    jobs = await stop_known_jobs(value.store, identifier)
+    disk = await asyncio.to_thread(purge_account_disk, identifier, session_ids)
+    return {"ok": True, "deleted": True, "jobs": jobs, "disk": disk}
 
 
 @router.post("/admin/users")

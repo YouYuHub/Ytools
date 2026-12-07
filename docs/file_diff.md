@@ -435,7 +435,25 @@ V2.0 已实现：版本链存储 / 10 个 REST 接口 / 编辑器（diff 视图 
 - **`_diff_stats` 去 O(L²)**：截断预算改增量累计（原每行全量 `sum(parts)`，长 diff 分钟级）；计数走完全部行，截断不再少计 +N/-M（与工具路径 `build_file_diff` 同语义）。
 - **前端**：diff 行超 2000 字符跳过 Prism 高亮（防压缩单行正则灾难回溯卡死主线程，回退纯文本）；`updateInlineBlocks` 改单遍实现（一次子节点扫描 + 一次块查询分组，原每轮一次子树扫描，活跃轮 1.5s 节奏下拖慢主线程）；`round_diff` 请求超 2s 打 console.warn（区分请求慢/渲染慢，便于定位）。
 
+**V2.9.1 追加（2026-12-03，轮次汇总净变化口径 + 缓存指纹修正）**：
+- **问题**：一轮内模型新建中间/测试文件后又删除，展开汇总时加载慢、且"加载前显示 N 个文件·M 次修改、加载后只剩 K 个"数字跳变。根因：①加载前头部数字来自触碰索引（含"新建又删除"的净零临时文件），加载后来自实际 diff 条目，两套口径不一致；②缓存指纹用"触碰 meta 最大 mtime"，而终端命令后的外部补记扫描（`disk_stat` 触碰）只刷 mtime 不改版本内容，导致缓存频繁误失效、整轮重算。
+- **净效果判定**（`_round_net_effect`，仅看轮初/轮末版本，不读快照）：`transient`（本轮新建又删除，轮初轮末都不存在）→ 从 `rounds_touched` 与 `round_diff` 双双剔除；`unchanged`（本轮前已存在、改完又改回）→ 保留条目标 unchanged（沿用 V2.9 契约）；`changed` → 读快照算 diff。索引与 diff 共用同一判定，保证"加载前头部文件数 == 加载后文件数"。
+- **`rounds.json` 口径版本号**（`_ROUNDS_INDEX_VERSION=2`）：旧口径索引（含临时文件）首次读取判失效，全量重建一次，老会话零手动迁移。
+- **`round_diff` unchanged 快速通道**：改回型文件仅凭版本哈希+存在状态判定，不读快照、不跑 difflib。
+- **缓存指纹改内容基**（`_round_versions_fingerprint`）：只取每文件 轮初版本+本轮末版本 的 `(key, hash, exists)` 三元组计算指纹——disk_stat 触碰不再误失效（实测 after_disk_touch 从整轮秒级重算降到毫秒级命中）；真实版本追加/导入覆盖/删链改变版本集合仍必失配重算（安全方向）。`round_diff` 内 meta 加载与指纹计算合并为单趟，不再二次读盘。
+
 阶段 3 预留：词级 diff（VS Code 行内字符级高亮）/ 双栏对比视图 / 快照文本文件的原子写入（当前 JSON 元数据原子替换，但文本快照仍直接写目标文件）/ 删除文件（delete_file）入链。任务级整体回滚（会话全部文件一次性 Revert）已于 V2.4 以 `revert_all` 落地；编辑器行内 Prism 语法高亮已于 V2.3 落地（见上）；external 快照自动探测已于 V2.8 以终端 resync 落地（已跟踪文件自动补记；手动“从磁盘刷新”保留）。
+
+**V2.9.2 追加（2026-12-04，轮底汇总“有概率卡加载中”三竞态）**：
+
+现象：展开轮底「文件变更」后长期停在「加载中…」，刷新或其它操作偶发恢复。根因均在前端 `round_diff.ts` 的 `ensureLoaded`，与后端无关（接口仅 `asyncio.to_thread` 转调，无锁）：
+
+1. **结果被丢弃且无重试**：请求在途时块被历史重绘/分页去重重建（`updateInlineBlocks` 会新建块），旧回调发现 `!block.isConnected || data-round 不匹配` 直接 `return`——数据既没落缓存、新块也没触发加载，于是永久占位。修复：**先落缓存再判归属**，并用 `findBlock(round)` 找当前块渲染（替身块也能收到结果）；块已折叠则只刷头，展开时命中缓存。
+2. **缓存就绪仍卡占位**：缓存命中分支只判 `body.children.length`，而占位态本身就是一个子节点，于是跳过重建，缓存永远渲染不出来。修复：新增 `bodyHasContent`（存在且不含 `.round-diff-state`），占位/空态一律重建。
+3. **同步抛错卡死守卫**：`client.fileRoundDiff()` 若同步抛错（非 Promise reject），`loadInflight[key]` 永不复位，后续全部 `early-return`。修复：`try/catch` + 非 Promise 兜底，均释放守卫并显错；另加 `loadStartedAt` 35s 安全阀（api 层已 30s 熔断，正常必 settle），超时强制释放并 `console.warn` 便于定位。渲染侧统一走 `safeRenderBody`，渲染异常降级为错误态+重试，不留半截 DOM。
+4. **失败分支优先用缓存**：若并发请求已成功写入缓存，错误回调不再覆盖为「加载失败」，直接渲染缓存。
+
+回归：`H5/test_h5/round_diff_race.test.js` 3 项（块重建丢结果 / 缓存就绪占位 / 同步抛错重试恢复）。注意测试写法：jsdom 中给 `<details>` 设 `open` 会自动派发一次 `toggle`，手动再 dispatch 会造成同块两次请求，故用“重试前一律抛错”的开关保证断言稳定。
 
 ## 10. 多文件补丁展示与失败回执（2026-10-23）
 

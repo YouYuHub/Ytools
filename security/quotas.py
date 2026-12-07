@@ -18,16 +18,17 @@ def limits(store, user, db=None):
         with store.database() as connection:
             return limits(store, user, connection)
     row = db.execute("SELECT data FROM account_limits WHERE user_id=?", (user["id"],)).fetchone()
-    base = {key: 0 for key in DEFAULTS} if user["role"] == "admin" else dict(DEFAULTS)
+    base = {key: 0 for key in DEFAULTS} if user["role"] in {"admin", "root"} else dict(DEFAULTS)
     return {**base, **(json.loads(row[0]) if row else {})}
 
 
 def update(store, actor, identifier, value):
     with store.database(True) as db:
-        store._admin(db, actor)
-        if not db.execute("SELECT 1 FROM users WHERE id=?", (identifier,)).fetchone():
-            raise Denied("账号不存在")
+        actor_row = store._admin(db, actor)
         user = db.execute("SELECT * FROM users WHERE id=?", (identifier,)).fetchone()
+        if user is None:
+            raise Denied("账号不存在")
+        store._manageable(actor_row, user)
         value = {**limits(store, user, db), **{key: number for key, number in value.items() if number is not None}}
         db.execute("INSERT OR REPLACE INTO account_limits VALUES(?,?)", (identifier, json.dumps(value)))
         store._audit(db, actor, "account.limits", identifier, **value)

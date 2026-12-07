@@ -21,7 +21,12 @@ class Principal:
 
     @property
     def admin(self):
-        return self.role == "admin"
+        # root 拥有全部管理员能力；普通 admin 的层级限制在身份存储层单独校验。
+        return self.role in {"admin", "root"}
+
+    @property
+    def root(self):
+        return self.role == "root"
 
 
 def current():

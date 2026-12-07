@@ -159,11 +159,27 @@ class IdentityStore:
 
     def initialized(self):
         with self.database() as db:
-            return bool(db.execute("SELECT 1 FROM users WHERE role='admin' AND enabled=1").fetchone())
+            return bool(db.execute("SELECT 1 FROM users WHERE role IN ('admin','root') AND enabled=1").fetchone())
+
+    def promote_earliest_admin(self):
+        """零迁移确定最高管理员：没有 root 时，把最早创建的启用 admin 提升为 root。
+
+        在 prepare 后调用；root 被删除且仍有其他管理员时，下次启动同样自动补齐 root。
+        """
+        with self.database(True) as db:
+            if db.execute("SELECT 1 FROM users WHERE role='root'").fetchone():
+                return None
+            row = db.execute("SELECT id FROM users WHERE role='admin' AND enabled=1 ORDER BY created,id LIMIT 1").fetchone()
+            if row is None:
+                return None
+            db.execute("UPDATE users SET role='root',auth_version=auth_version+1 WHERE id=?", (row["id"],))
+            db.execute("DELETE FROM login_sessions WHERE user_id=?", (row["id"],))  # 角色变化，旧会话重新登录
+            self._audit(db, "account-service", "user.root.promote", row["id"])
+            return row["id"]
 
     def create_user(self, name, password, role="member", display=None, *, actor=None, bootstrap=False):
         name = crypto.username(name)
-        if role not in {"admin", "operator", "member"}:
+        if role not in {"admin", "operator", "member"}:  # root 只能由初始化/自动迁移产生，不能重复创建
             raise ValueError("角色无效")
         if bootstrap and role != "admin":
             raise ValueError("首个账号必须是管理员")
@@ -183,14 +199,27 @@ class IdentityStore:
                            (identifier, name, crypto.display_name(display or name[:32]), encoded, role, time.time(), int(not bootstrap)))
             except sqlite3.IntegrityError as exc:
                 raise ValueError("用户名已存在") from exc
+            if bootstrap:
+                # 首个账号即最高管理员 root；普通管理接口和 create-user 都不能创建第二个 root。
+                db.execute("UPDATE users SET role='root' WHERE id=?", (identifier,))
+                role = "root"
             self._audit(db, actor or identifier, "user.create", identifier, role=role)
         return self.user(identifier)
 
     @staticmethod
     def _admin(db, actor):
-        row = db.execute("SELECT * FROM users WHERE id=? AND enabled=1 AND role='admin'", (actor,)).fetchone()
+        row = db.execute("SELECT * FROM users WHERE id=? AND enabled=1 AND role IN ('admin','root')", (actor,)).fetchone()
         if not row:
             raise Denied("需要有效管理员身份")
+        return row
+
+    @staticmethod
+    def _manageable(actor_row, target_row):
+        """root 可管理所有账户；普通管理员只能管理非管理员，或调整自己的设置。"""
+        if actor_row["role"] == "root" or actor_row["id"] == target_row["id"]:
+            return
+        if target_row["role"] in {"admin", "root"}:
+            raise Denied("只有最高管理员可以管理其他管理员账户")
 
     @staticmethod
     def _public(row, recovery_required=False):
@@ -220,25 +249,70 @@ class IdentityStore:
         if role is not None and role not in {"admin", "operator", "member"}:
             raise ValueError("角色无效")
         with self.database(True) as db:
-            self._admin(db, actor)
+            actor_row = self._admin(db, actor)
             row = db.execute("SELECT * FROM users WHERE id=?", (identifier,)).fetchone()
             if row is None:
                 raise Denied("账号不存在")
+            self._manageable(actor_row, row)
             next_role, next_enabled = role or row["role"], row["enabled"] if enabled is None else int(enabled)
-            if row["role"] == "admin" and row["enabled"] and (next_role != "admin" or not next_enabled):
-                if db.execute("SELECT count(*) FROM users WHERE enabled=1 AND role='admin'").fetchone()[0] <= 1:
+            if row["role"] in {"admin", "root"} and row["enabled"] and (next_role not in {"admin", "root"} or not next_enabled):
+                if db.execute("SELECT count(*) FROM users WHERE enabled=1 AND role IN ('admin','root')").fetchone()[0] <= 1:
                     raise Denied("不能禁用或降级最后一个有效管理员")
             db.execute("UPDATE users SET role=?,enabled=?,auth_version=auth_version+1 WHERE id=?", (next_role, next_enabled, identifier))
             db.execute("DELETE FROM login_sessions WHERE user_id=?", (identifier,))
             self._audit(db, actor, "user.change", identifier, role=next_role, enabled=bool(next_enabled))
         return self.user(identifier)
 
+    def delete_user(self, actor, identifier, *, password=None, code="", confirm=False):
+        """物理删除账户（完整注销）：账号 + 登录会话 + MFA + 配额/用量 + 偏好 + 会话归属。
+
+        不可恢复，调用方须先 stop_known_jobs 停任务，并在返回后清理该用户磁盘目录。
+        - actor == identifier（自助注销）：必须提供当前密码；已设 MFA 时还需动态码或一次性恢复码；
+        - actor != identifier（管理员删除他人）：调用方须已完成近期 MFA 验证（recent_admin），此处仅校验 admin 身份；
+        - 最后一个启用管理员不可删除（防系统失管）；confirm=True 表示已明确二次确认。
+        返回该用户全部会话 ID 列表（供 task_costs 预算清理）。
+        """
+        if not confirm:
+            raise Denied("删除账户不可恢复，请确认已知悉数据将被永久删除")
+        with self.database(True) as db:
+            offline = actor == "local-cli"  # 运维离线通道（manage_accounts delete-user）；HTTP 只传真实 user_id，永不命中
+            actor_row = None
+            if actor != identifier and not offline:
+                actor_row = self._admin(db, actor)
+            row = db.execute("SELECT * FROM users WHERE id=?", (identifier,)).fetchone()
+            if row is None:
+                raise Denied("账号不存在")
+            if actor_row is not None:
+                self._manageable(actor_row, row)  # 普通 admin 不能删除其他 admin/root；root 可以
+            if row["role"] in {"admin", "root"} and row["enabled"]:
+                if db.execute("SELECT count(*) FROM users WHERE enabled=1 AND role IN ('admin','root')").fetchone()[0] <= 1:
+                    raise Denied("不能删除最后一个有效管理员，请先授予其他账号管理员角色")
+            if actor == identifier:
+                # 自助注销：密码必填；密码哈希昂贵，先读出在事务外校验会破坏原子性——
+                # 这里保持与 reset_password 同口径（在写事务内校验），失败整体回滚。
+                if password is None or not crypto.password_matches(row["password_hash"], password):
+                    raise Denied("当前密码不正确")
+                if row["mfa_secret"]:
+                    from security.mfa_devices import consume_code
+                    consume_code(self, db, row, code)  # 支持动态码或一次性恢复码，失败抛 Denied 回滚
+            session_ids = [r[0] for r in db.execute("SELECT id FROM session_catalog WHERE owner=?", (identifier,))]
+            for table in ("login_sessions", "recovery_codes", "mfa_devices", "mfa_state", "mfa_changes",
+                          "mfa_recovery_required", "account_limits", "account_usage", "user_preferences",
+                          "session_catalog"):
+                db.execute(f"DELETE FROM {table} WHERE user_id=?" if table != "session_catalog"
+                           else "DELETE FROM session_catalog WHERE owner=?", (identifier,))
+            # username_history / audit 保留：防冒名重用 + 留痕（仅含 ID，不含敏感正文）
+            db.execute("DELETE FROM users WHERE id=?", (identifier,))
+            self._audit(db, actor, "user.delete", identifier, self_service=(actor == identifier), sessions=len(session_ids))
+        return session_ids
+
     def reset_password(self, actor, identifier, password, *, old_password=None):
         encoded = crypto.password_hash(password)
         with self.database(True) as db:
-            if actor != identifier:
-                self._admin(db, actor)
+            actor_row = self._admin(db, actor) if actor != identifier else None
             row = db.execute("SELECT * FROM users WHERE id=?", (identifier,)).fetchone()
+            if actor_row is not None and row is not None:
+                self._manageable(actor_row, row)  # 防止普通 admin 重置其他管理员密码接管账号
             if row is None or (actor == identifier and not crypto.password_matches(row["password_hash"], old_password)):
                 raise Denied("当前密码不正确")
             db.execute("UPDATE users SET password_hash=?,auth_version=auth_version+1,must_change=? WHERE id=?",
@@ -274,7 +348,7 @@ class IdentityStore:
             raise Denied("用户名、密码或账号状态不正确")
         now = time.time()
         identifier, secret = secrets.token_urlsafe(18), secrets.token_urlsafe(32)
-        needs_mfa = recovery_required or bool(row["mfa_secret"]) or (self.settings.require_mfa and row["role"] in {"admin", "operator"})
+        needs_mfa = recovery_required or bool(row["mfa_secret"]) or (self.settings.require_mfa and row["role"] in {"admin", "root", "operator"})
         expires = now + (300 if needs_mfa else self.settings.absolute_seconds)
         with self.database(True) as db:
             fresh = db.execute("SELECT * FROM users WHERE id=?", (row["id"],)).fetchone()

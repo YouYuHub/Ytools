@@ -144,10 +144,19 @@
       preview = { template, source, plan, request: token() }; previewBox.replaceChildren(node("h3", "", "确认新建会话配置"));
       previewBox.append(node("p", "template-hint", "将创建独立会话并填入任务草稿。当前会话及草稿保留，点击发送后才开始运行。"));
       const summary = plan.summary;
-      const lines = ["模板：" + summary.name, "工作目录：" + summary.work_dir, "模型：\n" + Object.entries(summary.models).map(([role, item]: [string, any]) => (roles.find(r => r[0] === role) || [role, role])[1] + "：" + item.provider + " / " + item.model).join("\n"),
-        "工具：" + (summary.tools.length ? summary.tools.map((t: any) => (t.server === "__builtin__" ? "内置工具" : t.server) + " / " + t.name).join("、") : "无工具"),
-        "预算：" + limits.map(([key, label]) => label + " " + (summary.budget[key] > 0 ? summary.budget[key] : "无限制")).join("；") + "（" + summary.currency + "）"];
-      previewBox.append(node("pre", "", lines.join("\n\n")), node("h3", "", "将填入的任务正文"), node("pre", "", summary.prompt));
+      // 配置概览：分块定义列表，比单段 pre 文本更易扫读
+      const grid = node("div", "template-preview-grid");
+      const block = (label: string, value: string) => {
+        const card = node("div", "template-preview-item");
+        card.append(node("div", "template-preview-label", label), node("div", "template-preview-value", value));
+        grid.append(card);
+      };
+      block("模板", summary.name);
+      block("工作目录", summary.work_dir);
+      block("模型", Object.entries(summary.models).map(([role, item]: [string, any]) => (roles.find(r => r[0] === role) || [role, role])[1] + "：" + item.provider + " / " + item.model).join("\n") || "（沿用全局默认）");
+      block("工具", summary.tools.length ? summary.tools.map((t: any) => (t.server === "__builtin__" ? "内置工具" : t.server) + " / " + t.name).join("、") : "无工具");
+      block("预算", limits.map(([key, label]) => label + " " + (summary.budget[key] > 0 ? summary.budget[key] : "无限制")).join("；") + "（" + summary.currency + "）");
+      previewBox.append(grid, node("h3", "", "将填入的任务正文"), node("pre", "", summary.prompt));
       (summary.warnings || []).forEach((warning: any) => previewBox.append(node("p", "template-hint", warning))); showPreview(true); status.textContent = "请核对配置与任务正文，再确认新建"; body.scrollTop = 0;
     });
   }

@@ -50,10 +50,11 @@ def status(store, principal):
     with store.database() as db:
         user = _account(store, db, principal)
         next_change = _next_change(db, user["id"])
-        setup = user["role"] in {"admin", "operator"} and not user["mfa_secret"]
-        return {"username": user["username"], "cooldown_days": COOLDOWN_DAYS,
+        setup = user["role"] in {"admin", "root", "operator"} and not user["mfa_secret"]
+        is_root = user["role"] == "root"
+        return {"username": user["username"], "cooldown_days": COOLDOWN_DAYS, "is_root": is_root,
                 "next_change_at": next_change, "mfa_required": bool(user["mfa_secret"] or setup),
-                "mfa_setup_required": setup, "can_change": not setup and next_change <= time.time()}
+                "mfa_setup_required": setup, "can_change": not is_root and not setup and next_change <= time.time()}
 
 
 def change(store, principal, username, password, code=""):
@@ -62,6 +63,8 @@ def change(store, principal, username, password, code=""):
     store.throttle(principal.user_id, principal.user_id, scope="username_change")
     with store.database() as db:
         snapshot = _account(store, db, principal)
+        if snapshot["role"] == "root":
+            raise Denied("最高管理员的登录用户名不可修改")
     # Keep the expensive password hash outside the SQLite write transaction.
     if not crypto.password_matches(snapshot["password_hash"], password):
         raise Denied("当前密码不正确")
@@ -78,7 +81,7 @@ def change(store, principal, username, password, code=""):
         if remaining > 0:
             raise ChangeError("登录用户名每 30 天可修改一次，请在冷却期结束后再试", status=429,
                               retry_after=max(1, int(remaining) + 1))
-        if user["role"] in {"admin", "operator"} and not user["mfa_secret"]:
+        if user["role"] in {"admin", "root", "operator"} and not user["mfa_secret"]:
             raise Denied("管理员和操作员必须先绑定验证器，再修改登录用户名")
         if user["mfa_secret"]:
             from security.mfa_devices import consume_code

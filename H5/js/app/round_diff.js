@@ -25,6 +25,8 @@ window.App = window.App || {};
     // 展开内容缓存：key=会话:轮次（changes 命中即复用，不再请求）
     let diffCache = {};
     let loadInflight = {};
+    // 守卫启动时间戳：fetch 自带 30s 超时仍被卡住时（同步抛错/未知 hung），35s 后强制释放。
+    let loadStartedAt = {};
     // 展开态记忆（窗口重建恢复，上限 500 条，与压缩块选择同口径）
     const openChoices = new Map();
     // 已确认（保留/撤销）持久化：localStorage 按会话+轮次记录，避免刷新重建后
@@ -188,6 +190,7 @@ window.App = window.App || {};
         cacheSid = null;
         diffCache = {};
         loadInflight = {};
+        loadStartedAt = {};
         Object.keys(pendingBump).forEach(function (rk) { delete pendingBump[rk]; });
         // 旧会话块立即清除（不等 DOM 重建，避免旧头残留）
         try {
@@ -599,6 +602,17 @@ window.App = window.App || {};
         }
         renderFilesWithActions(body, round, resolved);
     }
+    /** renderBody 的异常兜底：渲染抛错时显错+重试，不抛未捕获异常、不留半截 DOM。 */
+    function safeRenderBody(block, round, cached) {
+        try {
+            renderBody(block, round, cached);
+        }
+        catch (err) {
+            if (typeof console !== "undefined" && console.warn)
+                console.warn("[round-diff] round " + round + " render failed", err);
+            renderBodyError(block, round, (err && err.message) || "渲染失败");
+        }
+    }
     /** 展开内容懒加载：缓存命中（changes 一致）直接渲染，否则请求一次。 */
     function ensureLoaded(block, round, force) {
         const num = parseInt(round, 10);
@@ -608,28 +622,61 @@ window.App = window.App || {};
         const hit = touchedByRound[String(round)];
         const cached = diffCache[key];
         if (!force && cached && cached.sid === state.sessionId && hit && cached.changes === hit.changes) {
-            // 编程式 open 会异步再触发一次 toggle：已渲染过就跳过重建（只刷头）
+            // 编程式 open 会异步再触发一次 toggle：已渲染过就跳过重建（只刷头）；
+            // 但 body 若只是占位态（加载中/失败/空），必须重建，否则缓存就绪了还卡在占位上。
             const body = block.querySelector ? block.querySelector(".round-diff-inline-body") : null;
-            if (block._roundDiffLoadedFor !== String(round) || !body || !body.children.length) {
-                renderBody(block, round, cached);
+            const bodyHasContent = !!body && !!body.children.length && !body.querySelector(".round-diff-state");
+            if (block._roundDiffLoadedFor !== String(round) || !bodyHasContent) {
+                safeRenderBody(block, round, cached);
             }
             paintHead(block, round);
             return;
         }
-        if (loadInflight[key])
-            return;
+        if (loadInflight[key]) {
+            // 安全阀：fetch 自带 30s 超时，正常 30s 内必 settle；超过 35s 仍占位说明守卫已卡死
+            // （同步抛错/未知 hung），强制释放并继续，避免永久“加载中”。
+            const started = loadStartedAt[key] || 0;
+            if (started && Date.now() - started > 35000) {
+                loadInflight[key] = false;
+                delete loadStartedAt[key];
+                if (typeof console !== "undefined" && console.warn)
+                    console.warn("[round-diff] round " + num + " load guard stuck, force released");
+            }
+            else {
+                return;
+            }
+        }
         const client = api();
         if (!client || !client.fileRoundDiff || !App.messageDiff) {
             renderBodyState(block, "加载组件缺失");
             return;
         }
         loadInflight[key] = true;
+        loadStartedAt[key] = Date.now();
         if (!cached || cached.sid !== state.sessionId)
             renderBodyState(block, "加载中…");
         const sid = state.sessionId;
         const fetchStart = (typeof performance !== "undefined" && performance.now) ? performance.now() : 0;
-        client.fileRoundDiff(sid, num).then(function (data) {
+        let promise = null;
+        try {
+            promise = client.fileRoundDiff(sid, num);
+        }
+        catch (err) {
+            // 同步抛错（如参数异常）：必须清守卫并显错，否则后续全部 early-return 卡死
             loadInflight[key] = false;
+            delete loadStartedAt[key];
+            renderBodyError(block, round, (err && (err.detail || err.message)) || "加载失败");
+            return;
+        }
+        if (!promise || typeof promise.then !== "function") {
+            loadInflight[key] = false;
+            delete loadStartedAt[key];
+            renderBodyError(block, round, "加载接口返回异常");
+            return;
+        }
+        promise.then(function (data) {
+            loadInflight[key] = false;
+            delete loadStartedAt[key];
             if (fetchStart) {
                 const cost = performance.now() - fetchStart;
                 // 慢请求打点（>2s）：区分“请求慢”与“渲染慢”，便于定位性能问题
@@ -637,22 +684,42 @@ window.App = window.App || {};
                     console.warn("[round-diff] round " + num + " fetch took " + Math.round(cost) + "ms");
                 }
             }
-            if (!block.isConnected || state.sessionId !== sid)
-                return;
-            // 块已被重编号（插入后移）：内容归属漂移，丢弃本次结果等下次同步
-            if (block.getAttribute("data-round") !== String(round))
-                return;
+            // 先落缓存再判归属：即使发起块已被重建移除，数据也不丢，新块命中缓存即渲染。
+            // （key 含会话，跨会话旧响应落到旧 key，不污染新会话；noteSessionChanged 会整体清掉。）
             const files = (data && data.files) || [];
             const stats = (data && data.stats) || {};
             diffCache[key] = { sid: sid, changes: hit ? hit.changes : -1, stats: stats, files: files };
-            renderBody(block, round, diffCache[key]);
-            paintHead(block, round);
+            if (state.sessionId !== sid)
+                return; // 会话已切换：只留缓存，不碰 DOM
+            // 渲染当前块（发起块可能已被重建替换，用 findBlock 找替身，避免结果丢弃后无重试）
+            const current = findBlock(round);
+            const target = current || (block.isConnected && block.getAttribute("data-round") === String(round) ? block : null);
+            if (!target)
+                return;
+            if (!target.open) {
+                paintHead(target, round);
+                return;
+            } // 已折叠：只刷头，展开时命中缓存
+            safeRenderBody(target, round, diffCache[key]);
+            paintHead(target, round);
         }, function (err) {
             loadInflight[key] = false;
-            if (!block.isConnected || state.sessionId !== sid)
+            delete loadStartedAt[key];
+            if (state.sessionId !== sid)
                 return;
+            const current = findBlock(round);
+            const target = current || (block.isConnected && block.getAttribute("data-round") === String(round) ? block : null);
+            if (!target || !target.open)
+                return;
+            // 若缓存恰好就绪（并发成功），优先渲染缓存而不是报错
+            const nowCached = diffCache[key];
+            if (nowCached && nowCached.sid === state.sessionId) {
+                safeRenderBody(target, round, nowCached);
+                paintHead(target, round);
+                return;
+            }
             const msg = (err && (err.detail || err.message)) || "加载失败";
-            renderBodyError(block, round, msg);
+            renderBodyError(target, round, msg);
         });
     }
     /**

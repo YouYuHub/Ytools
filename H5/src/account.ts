@@ -48,16 +48,22 @@
     });
   }
   async function users(): Promise<void> {
-    if (auth.user.role !== "admin" || auth.user.password_change_required) return;
+    if (!["admin", "root"].includes(auth.user.role) || auth.user.password_change_required) return;
     el("adminUsers").hidden = false; el("adminAudit").hidden = false;
     const data = await api("/admin/users"); el("users").replaceChildren();
     data.users.forEach((user: any) => { const row = document.createElement("tr");
-      [user.username + " · " + user.name, user.role, user.enabled ? "启用" : "停用", user.mfa_enabled ? "已设置" : "待设置"].forEach(value => { const cell = document.createElement("td"); cell.textContent = value; row.append(cell); });
+      const manageable = auth.user.role === "root" || user.id === auth.user.id || !["admin", "root"].includes(user.role);
+      const roleLabels: Record<string, string> = { root: "最高管理员", admin: "管理员", operator: "可信操作员", member: "普通成员" };
+      [user.username + " · " + user.name, roleLabels[user.role] || user.role, user.enabled ? "启用" : "停用", user.mfa_enabled ? "已设置" : "待设置"].forEach(value => { const cell = document.createElement("td"); cell.textContent = value; row.append(cell); });
       const cell = document.createElement("td"), button = document.createElement("button"); button.textContent = user.enabled ? "停用" : "启用";
+      button.disabled = !manageable;
+      if (!manageable) button.title = "只有最高管理员可以管理其他管理员账户";
       button.addEventListener("click", async () => { if (!confirm("确认" + button.textContent + "此账号？停用将撤销登录并阻止继续执行。")) return;
         try { await api("/admin/users/" + encodeURIComponent(user.id), "PATCH", { enabled: !user.enabled }); await users(); } catch (error) { message((error as Error).message, true); }
       }); cell.append(button);
       const edit = document.createElement("button"); edit.textContent = "管理";
+      edit.disabled = !manageable;
+      if (!manageable) edit.title = "只有最高管理员可以管理其他管理员账户";
       edit.addEventListener("click", async () => { try {
         const data = await api("/admin/users/" + encodeURIComponent(user.id) + "/limits");
         editedUser = user; const form = el("editUserForm"); form.reset();
@@ -67,7 +73,17 @@
         form.elements.concurrent_models.value = data.limits.concurrent_models;
         el("editUserTitle").textContent = "管理 " + user.username; el("editUser").showModal();
       } catch (error) { message((error as Error).message, true); } });
-      cell.append(edit); row.append(cell); el("users").append(row);
+      cell.append(edit);
+      const del = document.createElement("button"); del.textContent = "删除"; del.className = "danger";
+      del.disabled = !manageable || user.id === auth.user.id;
+      del.title = user.id === auth.user.id ? "请使用下方「注销账号」入口" : manageable ? "永久删除该账号及全部数据" : "只有最高管理员可以删除其他管理员账户";
+      del.addEventListener("click", async () => {
+        if (!confirm("确定永久删除账号「" + user.username + "」？\n\n该账号的全部会话聊天记录、上传文件、文件版本链、任务模板将被物理删除，且不可恢复。此操作会撤销其全部登录并停止运行中的任务。")) return;
+        if (!confirm("再次确认：数据将被永久删除，无法找回。仍要删除「" + user.username + "」吗？")) return;
+        try { await api("/admin/users/" + encodeURIComponent(user.id), "DELETE", { confirm: true }); message("账号「" + user.username + "」及其数据已删除"); await users(); }
+        catch (error) { message((error as Error).message, true); }
+      });
+      cell.append(del); row.append(cell); el("users").append(row);
     });
     el("audit").textContent = JSON.stringify((await api("/admin/audit")).events, null, 2);
   }
@@ -108,6 +124,12 @@
   el("cancelEdit").addEventListener("click", () => { el("editUserForm").reset(); el("editUser").close(); });
   el("logout").addEventListener("click", () => auth.logout().catch((error: Error) => message(error.message, true)));
   el("logoutAll").addEventListener("click", async () => { try { await api("/auth/logout_all", "POST"); auth.lost(); } catch (error) { message((error as Error).message, true); } });
+  if (auth.user.password_change_required) el("dangerZone").hidden = true;
+  bind("deleteAccountForm", async (fields, form) => {
+    if (!confirm("最后确认：账号「" + auth.user.username + "」将被永久注销，全部聊天记录、上传文件、文件版本链、任务模板都会被物理删除，无法找回。确定继续吗？")) return;
+    await api("/user/account", "DELETE", { password: fields.get("password"), code: fields.get("code") || "", confirm: true });
+    form.reset(); message("账号已注销，全部数据已删除。"); auth.lost();
+  });
   renderAccountName();
   window.addEventListener("pagehide", () => { el("mfaCodes").textContent = ""; });
   el("profileForm").elements.name.value = auth.user.name;

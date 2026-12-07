@@ -392,6 +392,9 @@ def _refresh_index(meta: dict[str, Any]) -> None:
 
 
 _ROUNDS_FILENAME = "rounds.json"
+# 索引口径版本：v2=净变化口径（剔除"本轮新建又删除"的临时文件）。
+# 老索引无此字段/版本不符 → 读取判失效，首次读写时全量重建一次。
+_ROUNDS_INDEX_VERSION = 2
 
 
 def _rounds_path(session_id: str) -> Path:
@@ -399,16 +402,29 @@ def _rounds_path(session_id: str) -> Path:
 
 
 def _file_round_touches(meta: dict[str, Any]) -> dict[str, int]:
-    """单文件每轮触碰次数（与 rounds_touched 同口径：非 baseline 且 round>=1）。"""
-    touches: dict[str, int] = {}
-    for item in meta.get("versions") or []:
+    """单文件每轮触碰次数（净变化口径，与 round_diff 保留条目一致）。
+
+    只统计 role 非 baseline 且 round>=1 的版本；但剔除"本轮新建又删除"的
+    临时文件（transient：轮初轮末都不存在，净效果为零，不该算变更）。改回型
+    （unchanged：本轮前已存在、改完改回）仍计入，与 round_diff 保留 unchanged
+    条目的口径一致——保证"加载前头部数字 == 加载后文件数"。
+    """
+    versions = meta.get("versions") or []
+    by_round: dict[int, list[dict[str, Any]]] = {}
+    for item in versions:
         if item.get("role") == "baseline":
             continue
         round_no = _round_of(item)
         if round_no < 1:
             continue
-        key = str(round_no)
-        touches[key] = touches.get(key, 0) + 1
+        by_round.setdefault(round_no, []).append(item)
+    touches: dict[str, int] = {}
+    for round_no, in_round in by_round.items():
+        before = [v for v in versions if _round_of(v) < round_no or v.get("v") == 0]
+        start_v = before[-1] if before else None
+        if _round_net_effect(start_v, in_round[-1]) == "transient":
+            continue
+        touches[str(round_no)] = len(in_round)
     return touches
 
 
@@ -423,7 +439,7 @@ def _rebuild_rounds(session_id: str) -> dict[str, Any]:
         touches = _file_round_touches(meta)
         if touches:
             by_key[key] = touches
-    data = {"complete": True, "by_key": by_key}
+    data = {"complete": True, "version": _ROUNDS_INDEX_VERSION, "by_key": by_key}
     if _root_dir(session_id).exists():
         _atomic_write_json(_rounds_path(session_id), data)
     return data
@@ -436,8 +452,8 @@ def _refresh_rounds(meta: dict[str, Any]) -> None:
         data = _read_json(_rounds_path(sid))
     except OSError:
         data = None
-    if not isinstance(data, dict) or not data.get("complete"):
-        _rebuild_rounds(sid)  # meta 刚落盘，重建已包含本文件
+    if not isinstance(data, dict) or not data.get("complete") or data.get("version") != _ROUNDS_INDEX_VERSION:
+        _rebuild_rounds(sid)  # meta 刚落盘，重建已包含本文件；口径升级的旧索引同样重建
         return
     by_key = data.get("by_key")
     if not isinstance(by_key, dict):
@@ -465,13 +481,15 @@ def _purge_rounds_key(session_id: str, key: str) -> None:
 
 
 def _rounds_index(session_id: str) -> dict[str, Any] | None:
-    """读轮次索引 by_key；缺失/不完整/损坏返回 None（调用方回退全量扫描）。"""
+    """读轮次索引 by_key；缺失/不完整/损坏/口径过期返回 None（调用方回退全量扫描）。"""
     try:
         data = _read_json(_rounds_path(session_id))
     except OSError:
         return None
     if not isinstance(data, dict) or not data.get("complete"):
         return None
+    if data.get("version") != _ROUNDS_INDEX_VERSION:
+        return None  # 旧口径（含"本轮新建又删除"临时文件）→ 触发重建
     by_key = data.get("by_key")
     return by_key if isinstance(by_key, dict) else None
 
@@ -486,15 +504,27 @@ _round_diff_cache: dict[tuple[str, int], dict[str, Any]] = {}
 _round_diff_cache_lock = __import__("threading").Lock()
 
 
-def _round_metas_fingerprint(root: Path, keys: list[str]) -> int:
-    """触碰文件 meta 的最大 mtime_ns（缺失文件按 -1 计入，删链即失配）。"""
-    best = -1
-    for key in keys:
-        try:
-            best = max(best, (root / key / "meta.json").stat().st_mtime_ns)
-        except OSError:
-            return -1
-    return best
+def _round_versions_fingerprint(metas: list[dict[str, Any]], wanted: int) -> int:
+    """本轮相关版本的内容指纹（跨进程真相，用于缓存命中判定）。
+
+    只取每文件 轮初版本 + 本轮末版本 的 (key, hash, exists)——这三元组唯一
+    决定该文件本轮净 diff 结果。disk_stat 触碰/外部补记扫描只刷新 meta 的
+    mtime 而不改变版本内容，不会导致误失效；任何真实写入（版本追加改变末版本
+    哈希）、导入覆盖、删链（meta 消失）都会改变指纹 → 必失配重算（安全方向）。
+    """
+    parts: list[str] = []
+    for meta in metas:
+        versions = meta.get("versions") or []
+        in_round = [v for v in versions if _round_of(v) == wanted and v.get("role") != "baseline"]
+        before = [v for v in versions if _round_of(v) < wanted or v.get("v") == 0]
+        start_v = before[-1] if before else None
+        end_v = in_round[-1] if in_round else None
+        for item in (start_v, end_v):
+            if item is None:
+                parts.append("-")
+            else:
+                parts.append(f"{meta.get('key')}:{item.get('v')}:{item.get('hash')}:{_version_exists(item)}")
+    return hash("|".join(parts))
 
 
 def _round_diff_cached(root: Path, wanted: int, changes: int, fingerprint: int) -> dict[str, Any] | None:
@@ -993,6 +1023,62 @@ def _round_of(version: dict[str, Any]) -> int:
         return 0
 
 
+_EMPTY_HASH = hashlib.sha256(b"").hexdigest()[:16]
+
+
+def _version_exists(version: dict[str, Any] | None) -> bool:
+    """该版本对应的文件是否存在（exists 字段优先，缺失时按内容哈希判空）。"""
+    if version is None:
+        return False
+    return bool(version.get("exists", version.get("hash") != _EMPTY_HASH))
+
+
+def _round_net_effect(start_v: dict[str, Any] | None, end_v: dict[str, Any]) -> str:
+    """本轮净效果（仅看轮初/轮末版本，不读快照）：
+
+    - transient：本轮前不存在、本轮后也不存在（新建又删除的临时文件）→ 剔除；
+    - unchanged：本轮前已存在、改完又改回（内容与存在状态同轮初）→ 保留，标 unchanged；
+    - changed：有净内容/存在状态变化 → 需读快照算 diff。
+    """
+    old_exists = _version_exists(start_v)
+    new_exists = _version_exists(end_v)
+    if not old_exists and not new_exists:
+        return "transient"
+    if (start_v is not None and old_exists and new_exists
+            and start_v.get("hash") == end_v.get("hash")):
+        return "unchanged"
+    return "changed"
+
+
+_EMPTY_HASH = hashlib.sha256(b"").hexdigest()[:16]
+
+
+def _version_exists(version: dict[str, Any] | None) -> bool:
+    """版本对应的文件是否存在：优先显式 exists 标记，否则按内容哈希判空。"""
+    if version is None:
+        return False
+    if "exists" in version:
+        return bool(version.get("exists"))
+    return version.get("hash") != _EMPTY_HASH
+
+
+def _round_net_effect(start_v: dict[str, Any] | None, end_v: dict[str, Any]) -> str:
+    """本轮净效果（仅看轮初/轮末版本，不读快照）：
+
+    - transient：本轮前不存在、本轮后也不存在（新建又删除的临时文件）→ 汇总剔除；
+    - unchanged：本轮前已存在、改完又改回（内容哈希与存在状态都与轮初一致）→ 保留条目标 unchanged；
+    - changed：其余（净新增/净删除/内容有变化）→ 需读快照算 diff。
+    """
+    old_exists = _version_exists(start_v)
+    new_exists = _version_exists(end_v)
+    if not old_exists and not new_exists:
+        return "transient"
+    if (start_v is not None and old_exists and new_exists
+            and start_v.get("hash") == end_v.get("hash")):
+        return "unchanged"
+    return "changed"
+
+
 def _iter_metas(session_id: str):
     """逐个产出 (key, meta)；读不到/损坏的链跳过（只读接口的防御）。"""
     root = _root_dir(session_id)
@@ -1271,8 +1357,10 @@ def round_diff(session_id: str, round_number: int) -> dict[str, Any]:
     “内容无变化”），与 rounds_touched 的计数口径一致。
 
     性能：轮次索引定位本轮文件（只读触碰过的 meta，不扫全会话）；
-    同（根目录，轮次，触碰数，meta 最大 mtime）命中内存缓存直接返回
-    （重复展开/多窗口秒开；任何写入/导入/删链都会失配重算）。
+    净零文件（改回型/新建又删除）仅看版本元数据即可判定，不读快照、不跑
+    difflib；同（根目录，轮次，触碰数，版本内容指纹）命中内存缓存直接返回。
+    指纹基于本轮相关版本的 内容哈希/存在状态（disk_stat 触碰只刷 mtime 不改
+    版本内容 → 不再误失效；任何真实写入/导入/删链改变版本集合 → 必失配重算）。
     """
     try:
         wanted = int(round_number)
@@ -1293,16 +1381,18 @@ def round_diff(session_id: str, round_number: int) -> dict[str, Any]:
         changes = sum(
             _round_key_changes(by_key, key, wanted) for key in keys
         )
-        fingerprint = _round_metas_fingerprint(root, keys)
+        metas: list[dict[str, Any]] = []
+        for key in keys:
+            meta = _load_meta(session_id, key)
+            if meta is not None:
+                metas.append(meta)
+        fingerprint = _round_versions_fingerprint(metas, wanted)
         cached = _round_diff_cached(root, wanted, changes, fingerprint)
         if cached is not None:
             return cached
         files: list[dict[str, Any]] = []
-        for key in keys:
-            meta = _load_meta(session_id, key)
-            if meta is None:
-                continue
-            entry = _round_file_diff(meta, key, wanted)
+        for meta in metas:
+            entry = _round_file_diff(meta, meta["key"], wanted)
             if entry is not None:
                 files.append(entry)
         result = _round_diff_result(wanted, files)
@@ -1351,6 +1441,26 @@ def _round_file_diff(meta: dict[str, Any], key: str, wanted: int) -> dict[str, A
     start_v = before[-1] if before else None
     end_v = in_round[-1]
     display = meta.get("display_path") or key
+    effect = _round_net_effect(start_v, end_v)
+    if effect == "transient":
+        # 本轮新建又删除的临时文件：净效果为零，不进汇总（与索引口径一致）
+        return None
+    if effect == "unchanged":
+        # 改回型：轮初轮末内容与存在状态一致，无需读快照/跑 difflib（快速通道）
+        return {
+            "key": key,
+            "display_path": display,
+            "path": meta.get("path", display),
+            "action": "update",
+            "from_v": start_v["v"] if start_v is not None else None,
+            "to_v": end_v["v"],
+            "versions": [item["v"] for item in in_round],
+            "diff": "",
+            "lines_added": 0,
+            "lines_removed": 0,
+            "diff_truncated": False,
+            "diff_skipped": "unchanged",
+        }
     try:
         old_text = _read_version(meta, start_v) if start_v is not None else ""
         new_text = _read_version(meta, end_v)

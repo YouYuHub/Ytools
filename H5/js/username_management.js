@@ -17,10 +17,13 @@
             el("usernameCodeLabel").hidden = !settings.mfa_required;
             code.required = settings.mfa_required;
             button.disabled = !settings.can_change;
-            el("usernameStatus").textContent = settings.mfa_setup_required
-                ? "管理员和操作员请先绑定验证器，再刷新本页修改用户名。"
-                : !settings.can_change ? "下次可修改时间：" + new Date(settings.next_change_at * 1000).toLocaleString()
-                    : "修改后全部设备需要重新登录，账号数据和已绑定验证器保留。";
+            el("usernameStatus").textContent = settings.is_root
+                ? "最高管理员的登录用户名固定，不能修改；显示名仍可修改。"
+                : settings.mfa_setup_required
+                    ? "管理员和操作员请先绑定验证器，再刷新本页修改用户名。"
+                    : !settings.can_change ? "下次可修改时间：" + new Date(settings.next_change_at * 1000).toLocaleString()
+                        : "修改后全部设备需要重新登录，账号数据和已绑定验证器保留。";
+            form.querySelectorAll("input").forEach((input) => { input.disabled = settings.is_root; });
             section.hidden = false;
         }
         form.addEventListener("submit", async (event) => {

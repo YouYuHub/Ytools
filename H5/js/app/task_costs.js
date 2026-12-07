@@ -203,7 +203,8 @@
             App.toast("模型价格已保存");
             await load();
         })));
-        if (window.YtoolsAuth && window.YtoolsAuth.user.role !== "admin") {
+        const authUser = window.YtoolsAuth?.user;
+        if (authUser && !["admin", "root"].includes(authUser.role)) {
             pricing.querySelectorAll("input,select,button").forEach((input) => { input.disabled = true; });
             pricing.append(node("p", "task-cost-hint", "模型价格由管理员统一维护；上方任务预算保存到当前账号。"));
         }

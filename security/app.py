@@ -19,6 +19,7 @@ def install_security(app, settings=None):
     check_maintenance(HISTORY_ROOT.parent)
     store = IdentityStore(settings or SecuritySettings.from_env())
     store.prepare()
+    store.promote_earliest_admin()  # 老库零迁移：最早创建的启用管理员自动成为 root
     app.state.identity_store = store
     from routers.auth_router import router
     app.include_router(router, tags=["Accounts"])

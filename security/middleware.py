@@ -34,6 +34,7 @@ KNOWN_AUTH = {
     ("DELETE", "/auth/sessions/{identifier}"), ("POST", "/auth/mfa/start"), ("POST", "/auth/mfa/confirm"),
     ("POST", "/auth/mfa/verify"), ("POST", "/auth/reauthenticate"), ("POST", "/user/password"),
     ("GET", "/admin/users"), ("POST", "/admin/users"), ("PATCH", "/admin/users/{identifier}"),
+    ("DELETE", "/admin/users/{identifier}"), ("DELETE", "/user/account"),
     ("POST", "/admin/users/{identifier}/password"), ("GET", "/admin/audit"),
     ("POST", "/chat_history/ensure_session"),
     ("GET", "/user/usage"), ("GET", "/admin/users/{identifier}/limits"),

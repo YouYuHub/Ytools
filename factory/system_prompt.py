@@ -219,11 +219,10 @@ def build_sys_prompt(
     tool_call_timeout = _load_tool_call_timeout()
     if tool_call_timeout > 0:
         timeout_note = (
-            f"MCP 工具单次执行超时为 {tool_call_timeout:g} 秒（含连接/初始化/调用全过程），"
-            f"另有 {MCP_TOOL_CALL_TIMEOUT_GRACE_SECONDS:g} 秒宽限（实际等待两者之和）；"
-            "超时会被中止并返回错误。耗时可能较长的操作（构建、批量处理、"
-            "等待外部服务）请拆分为多次调用或缩小单次范围。"
-            "工具自带的超时参数可设为与配置值相同（宽限保证其输出能返回）。"
+            f"MCP 工具单次执行超时为 {tool_call_timeout:g} 秒；"
+            # f"另有 {MCP_TOOL_CALL_TIMEOUT_GRACE_SECONDS:g} 秒宽限（实际等待两者之和）；"
+            "超时会被中止并返回错误。"
+            f"工具自带的超时参数可设为与配置值相同（自带的 {MCP_TOOL_CALL_TIMEOUT_GRACE_SECONDS:g} 秒宽限大多情况下保证其输出能返回）。"
         )
     else:
         timeout_note = (
@@ -259,13 +258,13 @@ def build_sys_prompt(
                 # "read_media 工具不可用、不要尝试读取任何媒体引用；如需识别图片内容，"
                 # "请告知用户切换支持视觉的模型。音频不受影响，仍会以多模态部件回传。"
             )
-    tool_note = "你只能调用当前请求 tools 字段提供的工具；此前用过的工具若不在当前列表中，就不可用。"
+    tool_note = "请注意：**你只能调用当前请求 tools 字段提供的工具；此前用过的工具若不在当前列表中，就不可用；此前没有的，现在列表中则可用。"
     # 工具路由表（只保留跨工具分工：各工具的职责边界是 schema 给不了的；
     # 参数机制一律看各工具自身的 description/参数说明，不在此复述）。
     tool_choice_note = (
         "search_files 只搜文件内容、不列文件名，按文件名查找使用 list_files（若本轮可用）。"
-        "读文件用 read_file、局部修改用 edit_file、多文件修改用 apply_patch。"
-        "终端任务用 run_command 发起、poll_command 续取输出、stop_command 停止。"
+        # "读文件用 read_file、局部修改用 edit_file、多文件修改用 apply_patch。"
+        # "终端任务用 run_command 发起、poll_command 续取输出、stop_command 停止。"
         "输出出现替换字符或乱码时，用 encoding 指定编码重读。"
     )
     if include_user_progress_note:
@@ -307,15 +306,15 @@ def build_sys_prompt(
     else:
         # reasoning_limit <= 0：完整回传最近一次或不回传，但历史剥离机制不变
         notes.append(
-            "历史轮次的思考过程不会回传给你，只有最近一次的思考会保留；"
+            "特别注意：**历史轮次的思考过程不会回传给你，只有最近一次的思考会保留**；"
             "重要结论应写入正文回复或调用工具落盘，不要只留在思考里。"
         )
     numbered_notes = "\n".join(f"{index}、{note}" for index, note in enumerate(notes, start=1))
     media_prompt = build_media_tag_prompt() if include_media_prompt else ""
     return (
         "当前系统已安装基础 py 环境。\n"
-        "独立工具调用可同轮提交；需要前次结果时分轮调用。工具返回 [] 表示空值而不是失败。\n"
-        "注意：\n"
+        "独立工具调用可同轮提交；需要前次结果时分轮调用。\n"
+        "Ytools 使用说明：\n"
         f"{numbered_notes}\n"
         + media_prompt
     )
@@ -340,7 +339,7 @@ def build_runtime_system_text(
     """
     dir_text = work_dir if isinstance(work_dir, str) and work_dir.strip() else get_current_dir()
     return (
-        f"当前工作路径为<{_format_tool_result(dir_text)}>\n"
+        f"首先强调：**当前工作路径为<{_format_tool_result(dir_text)}>**\n"
         + build_sys_prompt(include_read_media_note=include_read_media_note)
     )
 
