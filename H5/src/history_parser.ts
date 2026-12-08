@@ -295,6 +295,10 @@ interface HistoryParserApi {
       agent_id: evt.agent_id || "",
       parent_tool_call_id: evt.parent_tool_call_id || "",
       agent_index: Number(evt.agent_index || 0),
+      // 接续标识：同一 agent_id 多次调用各自独立成块（聚合键见 foldSubAgentEvent）
+      resumed: !!evt.resumed,
+      invocation: evt.invocation != null ? Number(evt.invocation) : 1,
+      resumed_status: typeof evt.resumed_status === "string" ? evt.resumed_status : "",
       task: evt.task || "",
       task_summary: summarizeTask(evt.task),
       todo: Array.isArray(evt.todo) ? evt.todo : null,
@@ -320,11 +324,14 @@ interface HistoryParserApi {
 
   /**
    * 把子任务事件折叠进 records：
-   * start 新建块；其余按 agent_id 追加到最近一块；done 收尾。
+   * start 新建块；其余按“父调用 ID（缺失回退 agent_id）”追加到最近一块；done 收尾。
    * 块记录保持在其 start 事件出现的位置（时间顺序不变）。
+   * 同一 agent_id 接续多次时：每次 start 的 parent_tool_call_id 不同，各自独立成块，
+   * 后续事件按调用 ID 路由，不会串到旧块上。
    */
   function foldSubAgentEvent(records: HistoryRecord[], evt: any, openBlocks: Record<string, HistoryRecord>, eventIndex: number): void {
     const agentId = evt.agent_id || "";
+    const routeKey = evt.parent_tool_call_id || agentId;
     if (evt.phase === "start") {
       const existing = evt.parent_tool_call_id && records.find(function (record) {
         return record.kind === "agentBlock" && record.parent_tool_call_id === evt.parent_tool_call_id;
@@ -332,22 +339,29 @@ interface HistoryParserApi {
       const record = existing || subAgentRecord(evt);
       if (existing) Object.assign(record, subAgentRecord(evt));
       else records.push(record);
-      openBlocks[agentId] = record;
+      openBlocks[routeKey] = record;
+      // agent_id 别名：缺调用 ID 的老事件/部分事件仍能按 agent_id 归位；
+      // 接续复用同一 agent_id 时别名指向最新块（新事件都带调用 ID，不受影响）。
+      if (agentId && agentId !== routeKey) openBlocks[agentId] = record;
       record.source_event_index = eventIndex;
       return;
     }
-    const block = openBlocks[agentId] || null;
+    const block = openBlocks[routeKey] || null;
     if (!block) return; // 孤儿事件（start 缺失）：忽略
     if (evt.phase === "done") {
       block.status = evt.status || "done";
       block.final_reply = typeof evt.final_reply === "string" ? evt.final_reply : "";
       block.rounds = evt.rounds != null ? Number(evt.rounds) : block.rounds;
+      if (evt.rounds_total != null) block.rounds_total = Number(evt.rounds_total);
+      if (evt.invocation != null) block.invocation = Number(evt.invocation);
       block.usage_total = evt.usage_total && typeof evt.usage_total === "object" ? evt.usage_total : block.usage_total;
       block.error = typeof evt.error === "string" ? evt.error : "";
       block.ended_at = evt.ended_at || evt.timestamp || "";
       block.done_emitted = true;
       block.done_event_index = eventIndex;
-      delete openBlocks[agentId];
+      delete openBlocks[routeKey];
+      // 别名只在仍指向本块时清理（接续后别名已指向新块，不能误删）。
+      if (agentId && agentId !== routeKey && openBlocks[agentId] === block) delete openBlocks[agentId];
       return;
     }
     // delta 仅实时推流（JSONL 白名单本就不含，防御式跳过）
@@ -501,7 +515,7 @@ interface HistoryParserApi {
       roundCounter += 1;
       const roundNo = roundCounter;
       const roundStart = records.length; // 本行产生的 records 起点（子块统一补轮次号用）
-      const openBlocks: Record<string, HistoryRecord> = {}; // agent_id -> agentBlock record（轮内聚合）
+      const openBlocks: Record<string, HistoryRecord> = {}; // 父调用ID（缺失回退agent_id）-> agentBlock record（轮内聚合）
       const anchoredCompactions = pendingRoundCompactions[roundNo] || [];
       delete pendingRoundCompactions[roundNo];
       // 预扫描收集的锚点行（含物理位置在轮次行之后的旧文件）并入归位列表：
@@ -565,7 +579,7 @@ interface HistoryParserApi {
         }
         const ts = evt.timestamp || "";
 
-        // 子任务事件块：按 agent_id 聚合（渲染顺序与 events 顺序一致）
+        // 子任务事件块：按父调用 ID 聚合（渲染顺序与 events 顺序一致）
         if (evt.event === "sub_agent") {
           foldSubAgentEvent(records, evt, openBlocks, eventIndex);
           return;

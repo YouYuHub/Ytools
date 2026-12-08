@@ -63,6 +63,7 @@ from factory.agent_runtime.builtin_tools import (
     COMMAND_TOOL_NAMES,
     SEARCH_FILES_NAME,
     SUB_AGENT_TOOL_NAME,
+    SUB_AGENT_LIST_TOOL_NAME,
     TODO_TOOL_NAME,
     WRITE_FILE_NAME,
     READ_MEDIA_NAME,
@@ -801,7 +802,7 @@ async def _emit_sub_agent_event(session_chat_memory, stream, payload: dict[str, 
 
 
 def _build_sub_agent_contexts(
-    sub_agent_calls: list[tuple[int, dict, str, list[dict] | None]],
+    sub_agent_calls: list[tuple[int, dict, str, list[dict] | None, str | None, dict | None]],
     *,
     round_tools: list[dict[str, Any]],
     round_tool_servers: dict[str, str],
@@ -817,13 +818,17 @@ def _build_sub_agent_contexts(
     """把父循环收集的 sub_agent 调用转成 SubAgentContext 列表（docs/sub_agent_v1.md §6.1）。
 
     工具快照在派发时刻固化：
-    - 剔除 sub_agent（V1 禁止嵌套）与 ask_user（子任务无用户通道）；
+    - 剔除 sub_agent（V1 禁止嵌套）、sub_agent_list（子不能查/接续兄弟）与
+      ask_user（子任务无用户通道）；
     - read_media：父级本轮未启用，或模型不支持视觉（parent_vision_enabled
       为 False）时一律不注入——schema 不进子任务请求，子模型就无从知道并
       调用该工具（支持时正常注入，子任务执行链已接内置处理）。
+    - 接续调用（元组带 resume_agent_id/resume_state）：沿用历史 agent_id，
+      Runner 从 resume_state 恢复后把本次 task 追加续跑；新派发的 ID 生成
+      会避开同批接续 ID，不会撞车。
     """
     limits = load_sub_agent_limits()
-    used_agent_ids: set[str] = set()
+    used_agent_ids: set[str] = {call[4] for call in sub_agent_calls if call[4]}
     contexts: list["SubAgentContext"] = []
     # 派发层 read_media 可见性按"实际执行子任务的模型"判定：
     # sub_agent_model 独立子模型支持视觉 → 注入；父级/子模型不支持视觉 → 不注入
@@ -831,7 +836,7 @@ def _build_sub_agent_contexts(
     from factory.agent_runtime.sub_agent import resolve_sub_agent_vision_enabled
     sub_vision_enabled = resolve_sub_agent_vision_enabled(parent_vision_enabled)
     read_media_blocked = not sub_vision_enabled
-    for agent_index, (tool_index, tc, task_text, initial_todo) in enumerate(sub_agent_calls):
+    for agent_index, (tool_index, tc, task_text, initial_todo, resume_agent_id, resume_state) in enumerate(sub_agent_calls):
         tool_call_id = tc.get("id", "") if isinstance(tc, dict) else ""
         # 子工具白名单 = 父级本轮工具快照 − sub_agent − ask_user。
         child_tools: list[dict[str, Any]] = []
@@ -839,7 +844,7 @@ def _build_sub_agent_contexts(
         child_original_names: dict[str, str] = {}
         for tool_def in round_tools:
             tool_name = _tool_name_from_definition(tool_def)
-            if not tool_name or tool_name in (SUB_AGENT_TOOL_NAME, ASK_USER_TOOL_NAME):
+            if not tool_name or tool_name in (SUB_AGENT_TOOL_NAME, SUB_AGENT_LIST_TOOL_NAME, ASK_USER_TOOL_NAME):
                 continue
             if tool_name == READ_MEDIA_NAME and read_media_blocked:
                 continue
@@ -849,7 +854,8 @@ def _build_sub_agent_contexts(
                 child_original_names[tool_name] = (round_tool_original_names or {}).get(tool_name, tool_name)
         from factory.agent_runtime.permission_runtime import CURRENT
         runtime = CURRENT.get()
-        proposed_agent_id = new_agent_id(used_agent_ids)
+        # 接续调用沿用历史 agent_id（同批已去重）；新派发避开同批所有 ID 生成。
+        proposed_agent_id = resume_agent_id or new_agent_id(used_agent_ids)
         contexts.append(SubAgentContext(
             agent_id=runtime.child_id(tool_call_id, proposed_agent_id) if runtime else proposed_agent_id,
             parent_agent_id="main",
@@ -859,6 +865,8 @@ def _build_sub_agent_contexts(
             session_id=session_id,
             task=task_text,
             initial_todo=initial_todo,
+            is_resume=bool(resume_agent_id),
+            resume_state=resume_state,
             tools=child_tools,
             tool_servers=child_servers,
             tool_original_names=child_original_names,
@@ -2447,7 +2455,10 @@ async def _run_chat_generation(
             # 内置工具与 MCP 工具分开执行
             builtin_results = DurableResults(permission_runtime, "main", permission_results)
             external_parsed_tools = []
-            sub_agent_calls: list[tuple[int, dict, str, list[dict] | None]] = []
+            sub_agent_calls: list[tuple[int, dict, str, list[dict] | None, str | None, dict | None]] = []
+            # 接续去重：同批重复接续同一 agent_id 会读写同一份状态文件，后者直接报错
+            # （引导父模型串行调用或改用新实例），避免两个并发任务互相覆盖。
+            seen_resume_agent_ids: set[str] = set()
             todo_updated = False
             ask_user_pending = False
             ask_user_questions: list[dict[str, Any]] = []
@@ -2654,8 +2665,25 @@ async def _run_chat_generation(
                         "error": None,
                     })
                     continue
+                if tn == SUB_AGENT_LIST_TOOL_NAME:
+                    # 接续发现通道：实时读盘列出可接续的子智能体（不受压缩影响）。
+                    # 只读、无参数；子任务白名单不含本工具（子不能再查/接续兄弟）。
+                    from factory.agent_runtime.builtin_tools import execute_sub_agent_list
+                    try:
+                        list_result = await run_sync_tool(execute_sub_agent_list, session_id)
+                    except Exception as exc:
+                        list_result = {"error": f"列出子智能体失败：{exc}"}
+                    builtin_results.append({
+                        "index": idx,
+                        "tool_call": tc,
+                        "tool_name": tn,
+                        "tool_args": ta,
+                        "result": list_result,
+                        "error": None,
+                    })
+                    continue
                 if tn == SUB_AGENT_TOOL_NAME:
-                    # 子智能体派发：解析 task/todo；真正的执行（并发 gather）
+                    # 子智能体派发：解析 task/todo/agent_id；真正的执行（并发 gather）
                     # 在下方 external_parsed_tools 阶段统一进行，保证子任务与
                     # MCP 工具同轮并发（builtin_results 只放校验错误占位）。
                     task_text, task_error = normalize_sub_agent_task(
@@ -2680,7 +2708,38 @@ async def _run_chat_generation(
                             builtin_results.append({"index": idx, "tool_call": tc, "tool_name": tn,
                                                     "tool_args": ta, "result": {"error": todo_error}, "error": None})
                             continue
-                    sub_agent_calls.append((idx, tc, task_text, initial_todo))
+                    # 接续派发：agent_id 指向历史子智能体（状态在会话侧车）。
+                    resume_agent_id: str | None = None
+                    resume_state: dict | None = None
+                    raw_resume = ta.get("agent_id") if isinstance(ta, dict) else None
+                    if raw_resume is not None and str(raw_resume).strip() != "":
+                        from memory.sub_agent_store import load_state as load_sub_agent_state
+                        from memory.sub_agent_store import normalize_agent_id as normalize_resume_id
+                        resume_agent_id, resume_error = normalize_resume_id(raw_resume)
+                        if resume_error is not None:
+                            builtin_results.append({"index": idx, "tool_call": tc, "tool_name": tn,
+                                                    "tool_args": ta, "result": {"error": resume_error}, "error": None})
+                            continue
+                        if resume_agent_id in seen_resume_agent_ids:
+                            builtin_results.append({"index": idx, "tool_call": tc, "tool_name": tn,
+                                                    "tool_args": ta, "result": {"error":
+                                                        f"同批重复接续子智能体 {resume_agent_id}：请串行调用（等上一个返回后再派下一个），或不传 agent_id 新开实例"},
+                                                    "error": None})
+                            continue
+                        try:
+                            resume_state = load_sub_agent_state(session_id, resume_agent_id)
+                        except ValueError as exc:
+                            builtin_results.append({"index": idx, "tool_call": tc, "tool_name": tn,
+                                                    "tool_args": ta, "result": {"error": str(exc)}, "error": None})
+                            continue
+                        if resume_state is None:
+                            builtin_results.append({"index": idx, "tool_call": tc, "tool_name": tn,
+                                                    "tool_args": ta, "result": {"error":
+                                                        f"子智能体 {resume_agent_id} 没有可接续的状态（可能已被删除轮次回滚清理），请不传 agent_id 重新派发"},
+                                                    "error": None})
+                            continue
+                        seen_resume_agent_ids.add(resume_agent_id)
+                    sub_agent_calls.append((idx, tc, task_text, initial_todo, resume_agent_id, resume_state))
                     continue
                 # 内置文件编辑工具（write_file/edit_file）：服务端本地执行，
                 # 结构化结果（path/replacements 等）为后续文件 diff 预留

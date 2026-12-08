@@ -163,10 +163,11 @@ class SubAgentContext:
 SUB_AGENT_TOOL_NAME = "sub_agent"
 ```
 
-工具 schema（function 定义）要点：
+工具 schema（function 定义）要点（接续扩展见 §16）：
 - 参数：
-  - `task`（string，必填）：子任务目标。**描述中强制要求自包含**——必须写入：目标与验收标准、涉及的文件/目录绝对路径、已有事实与结论、约束（如"只读不改"）、期望的回复内容（结论+证据+路径）。
-  - `todo`（array，可选）：初始任务计划，元素 `{id, content, status}`，语义与 `todo_write` 一致（≤20 项），经 `normalize_todo_items` 校验（校验失败不阻断派发：剔除该参数并在 worker 日志告警，start 事件缺省 todo 字段）。
+  - `task`（string，必填）：子任务目标。**描述中强制要求自包含**——新建时写入目标与验收标准、涉及的文件/目录绝对路径、已有事实与结论、约束（如"只读不改"）、期望的回复内容（结论+证据+路径）；接续时写增量目标即可。
+  - `agent_id`（string，可选）：要接续的子智能体 ID（`agent_<hex>`，不传则新建，详见 §16.1）。
+  - `todo`（array，可选）：初始任务计划，元素 `{id, content, status}`，语义与 `todo_write` 一致（≤20 项）；接续时不传沿用上次计划，传入则整表替换。参数校验（`Draft202012Validator` 与 `normalize_todo_items`）失败时返回工具错误结果。
 - description（父级提示词，教模型正确使用）：
   - 何时使用：可并行的独立调研/检索/批量处理子任务；需要大量中间工具调用但父级只关心结论的场景；
   - 何时不用：单次工具调用能完成的事（直接调工具）；需要用户交互的决策（用 ask_user）；
@@ -422,7 +423,7 @@ class SubAgentRunner:
 
 | SSE 帧 | 落盘 | 前端行为 |
 |---|---|---|
-| `{event:"sub_agent", phase:"start", agent_id, parent_agent_id, parent_tool_call_id, agent_index, task, todo?, tools, rounds_limit}` | ✅ | 创建子任务块（标题=「子任务」+ task 首行前 80 字摘要，状态徽标"运行中"） |
+| `{event:"sub_agent", phase:"start", agent_id, parent_agent_id, parent_tool_call_id, agent_index, task, todo?, tools, rounds_limit, model?, resumed?, invocation?, resumed_status?}` | ✅ | 创建子任务块（新建显示「子任务」，接续显示「子任务（接续 · 第N次）」+ task 首行前 80 字摘要，状态徽标"运行中"） |
 | `{event:"sub_agent", phase:"delta", agent_id, reasoning_delta?, content_delta?}` | ❌ | 块内思考/正文流式渲染 |
 | `{event:"sub_agent", phase:"model_call", agent_id, seq, reasoning_content, content, tool_calls}` | ✅ | 块内追加一条模型调用记录 |
 | `{event:"sub_agent", phase:"tool_start", agent_id, tool_call_id, function_name, arguments}` | ✅ | 块内工具块置"执行中" |
@@ -431,7 +432,7 @@ class SubAgentRunner:
 | `{event:"sub_agent", phase:"notice", agent_id, message, retry_kind, seq}` | ✅ | 块内浅色条目展示交付保障重试提示（空收尾重试/断流续跑/todo 提醒，§10.1） |
 | `{event:"sub_agent", phase:"progress", agent_id, activity, detail, rounds, elapsed_seconds}` | ✅ | 更新活动徽标，记录模型请求、执行工具、重试和压缩等阶段 |
 | `{event:"sub_agent", phase:"heartbeat", agent_id, activity, detail, rounds, elapsed_seconds, idle_seconds}` | ❌ | 每 5 秒更新活动、有效耗时；等待审批/预算时显示相应状态，不追加正文或强制滚动 |
-| `{event:"sub_agent", phase:"done", agent_id, status, final_reply, rounds, usage_total, error}` | ✅ | 块收口折叠为摘要条，可展开回看全量轨迹 |
+| `{event:"sub_agent", phase:"done", agent_id, status, final_reply, rounds, rounds_total?, invocation?, usage_total, error}` | ✅ | 块收口折叠为摘要条，可展开回看全量轨迹 |
 
 - **父级 tool_start 帧补字段**：`chat_factory.py` 工具开始事件循环处，为所有帧（不只 sub_agent）追加 `tool_call_id`（additive，旧前端无害）；前端可在 `sub_agent/start` 到达前用 parent_tool_call_id 预建块占位。
 - **父级 tool_return（function_name=sub_agent）**：前端不渲染为普通工具气泡，改为块尾部"最终回复已返回父智能体"引用条（点击关联父气泡）。
@@ -581,3 +582,69 @@ class SubAgentRunner:
 
 
 子任务卡片与其他工具块左边缘对齐，标题使用内置 `sub_agent` SVG 图标。标题保留首行短摘要；展开后的“任务”区显示完整 `start.task` 原文，保留换行、自动折行且不限制区域高度。计划更新只替换任务/计划区，不重复追加任务正文，也不重置调用参数折叠状态。
+
+---
+
+## 16. 接续派发（2026-12-07）：父模型用 agent_id 让子智能体承接上次工作继续
+
+V1 原语义“一次调用、一次销毁”不变；新增可选的显式接续：父模型在 `sub_agent` 调用里传 `agent_id`，子智能体从上次结束时的运行态恢复，把本次 `task` 作为新用户消息追加后继续跑 Agent 循环。适用于长任务分段推进（上一轮 `max_rounds`/`timeout`/`stopped`/`error` 中断后不断点续跑），不用重读一遍代码/文档。
+
+### 16.1 父模型视角（工具契约）
+
+- 工具定义新增可选参数 `agent_id`（`agent_<hex>`，`SUB_AGENT_TOOL_DEFINITION`）。
+- 每次子任务返回的文本尾部固定附带脚注（截断后追加，必达）：
+  `[sub_agent_id=agent_xxx | status=done | rounds=3 | invocation=1]` + 一行接续写法提示。
+- 接续写法：`sub_agent(agent_id="agent_xxx", task="增量目标…")`。`task` 写增量目标即可，不必重复前置说明；`todo` 不传则沿用恢复的计划，显式传则替换旧计划（并重新注入计划提示）。
+- 约束：同批并发调用不得重复接续同一 `agent_id`（后者直接返回结构化错误，引导串行或新开实例）；`agent_id` 不存在/状态损坏时同样返回明确错误，不静默新建（避免父模型误以为接上了）。
+
+### 16.2 状态存储（`memory/sub_agent_store.py`）
+
+展示轨迹仍归主历史 JSONL（回放/搜索/计费口径不变）；可续跑运行态独立存 `sidecars/sub_agents/<agent_id>.json`（`protocol_path` 口径，账号隔离天然继承；离线模式走哈希分目录）。每次调用结束时（done/error/stopped/timeout/max_rounds/中断全覆盖，`SubAgentRunner.run()` 的 `finally` 写回，失败只告警不影响交付）落盘：
+
+- 身份与版本：`agent_id/session_id/status/created_at/updated_at/invocation_count/created_parent_round/saved_parent_round`；
+- `messages`（落盘前过 `sanitize_tool_call_pairing`，孤立 tool_calls 不会 400 上游）、`todo`/`todo_touched`；
+- 累计视图：`rounds_total`、`active_seconds_total`、`usage_total`（基线+本次增量合并）；
+- 协议上下文：`api_type`、`source_key`（模型/端点/账户身份）、`responses_seen_ids`、`active_provider_state`；
+- `task_media_references`（媒体白名单，跨次累计）、`read_media_injected_refs`（去重键）、`file_reads`（本 agent 的 `{path: content_hash}`）；
+- `snapshots_by_round`：按父轮次号的每次结束快照（快照内不再嵌套），供删除轮次回滚。
+
+媒体二进制不进状态文件：落盘前非 text 部件原位替换为文本占位（含引用 key，可用 `read_media` 重新读取），对应去重键同步置空（否则去重会阻止模型重新查看）。远端链（Responses `previous_response_id`）与原生回放记录仍在各自 sidecar，恢复时按源一致性门控决定沿用还是回退。
+
+### 16.3 恢复语义（`SubAgentRunner`）
+
+- 预算按“本次增量”从零起计（`max_rounds`/`timeout_seconds` 都是单次调用上限，不是累计上限）；累计值只用于展示与落盘。
+- 恢复的消息必须以 system 开头，否则拒绝接续（防坏数据污染）。
+- 协议门控（`_run_inner` 解析出本次模型配置后执行一次）：本次 `source_key`+`api_type` 与恢复值一致才沿用 `seen_ids`/`provider_state`；不一致则剥离消息中的 `provider_state`、丢弃 `seen_ids`，回退纯本地重放。Responses 若遗留上次中断的未确认请求（`pending_request_ref`），先 `invalidate` 重建链再跑。
+- 接续超窗不直接报错：恢复历史 + 新 task 超出窗口时先走一次压缩，压完仍超才按原口径报错。
+- 文件读基线以 `setdefault` 注入本轮 `SubAgentFileAccess`（不覆盖同批更新鲜的读取；写时 `expected_hash` 仍会拦截过期基线并提示重读）。
+- 同任务内审批检查点隔离：Runner 挂起检查点读取时校验 `parent_tool_call_id` 归属（丢弃上次调用的残留）；已完成子任务结果缓存键（`result:<agent>:<call>`）与模型/工具指纹键（`bind_config` 入参 `agent + ":" + call`，存储键 `config:<agent>:<call>`）均带上父调用 ID，任务重试回放不错配。审批路由/执行幂等键仍用裸 `agent_id`（同任务内接续天然串行，无并发冲突）。
+- 挂起与接续的优先级：审批挂起时**不写** sidecar（本次调用会被重试回放，现在落盘会被覆盖还导致累计计数双计）；重试时同次调用的检查点重放优先于 sidecar 恢复（消息/计划沿用检查点，只从 sidecar 补累计基线）。放弃重试的任务，其 sidecar 停留在上一次调用结束态，仍是合法恢复点。
+
+### 16.4 删除/导入/导出联动
+
+- `delete_rounds` 成功后联动回滚（`rollback_on_delete_rounds`，结果进返回体的 `sub_agent_rollback`；`dry_run` 与单条引导消息删除不触碰状态）：
+  - `truncate`：丢弃 `round >= 起始轮` 的快照；当前状态若产生于被删范围则恢复到剩余最新快照，无剩余则删文件；
+  - `single`：丢弃 `round == 该轮` 的快照，`>` 该轮的键与记录轮次下移一位（轮次是位置编号）；当前状态若恰产生于该轮则同样恢复或删除。
+- 导入：`_retire_import_sidecars` 连带作废旧 `sub_agents/`（导出包本就不含 sidecars，导入会话天然从零开始；覆盖导入时旧状态残留会被误接续）。
+- 删除会话：账号模式整目录删（含 sidecars）；离线模式逐项删时补上 `sub_agents/` 目录。
+- 导出分享包不含子智能体状态：接续能力不随分享迁移（与 `.pending/.todo` 同口径）。
+- 已知边界：`truncate_rounds_for_reanswer`（`ask_user` 覆盖重答截断）与 `clear_chat_history`（清空历史）当前未联动回滚/清空 `sidecars/sub_agents/`。
+
+### 16.5 前端（各自独立成卡 + 接续徽标）
+
+- 实时（`stream_pipeline.ts`）与历史（`history_parser.ts`）的聚合主键一律改为 `parent_tool_call_id`（缺失回退 `agent_id`，老数据兼容）：同一 agent 接续 N 次产生 N 张卡片，事件与 `tool_return` 各归其块；`start` 携带新调用 ID 时一律建新块，不复用 `agentById` 命中的旧块。
+- `start` 事件新增 `resumed/invocation/resumed_status`，`done` 新增 `rounds_total/invocation`：卡片标题显示“子任务（接续 · 第N次）”（hover 注明接续来源与上次状态），状态徽标后缀仍展示本次 `rounds`（`rounds_total` 保留于事件与历史记录字段），块尾引用条追加“（接续第 N 次执行）”。
+- 停止按钮仍按 `agent_id` 寻址：同任务内接续天然串行，同时最多一个运行实例，语义不变。
+
+### 16.6 测试
+
+- 后端 `test/test_sub_agent_resume.py`（19 项）：存储往返/损坏/非法 ID、媒体剥离、truncate/single 回滚（含键位移）、恢复（追加/替换计划/孤立修复/坏状态拒绝/检查点重放优先）、落盘结构与累计合并、协议门控双向、挂起跳过落盘、脚注与缓存键格式、mock 模型两轮端到端（新建→接续）。
+- 前端 `H5/test_h5/sub_agent_resume.test.js`（4 项）：实时双卡路由与 `tool_return` 各归其块、历史双块解析与字段透传、缺调用 ID 老数据回退聚合。
+- 既有 `test_sub_agent.py` 的 `_cleanup_files` 补清接续侧车目录（Runner 收尾落盘会写真实目录）。
+
+### 16.7 可发现性补强（2026-12-07）：摘要保真 + sub_agent_list
+
+接续凭证（结果尾部 `[sub_agent_id=...]` 脚注）随工具结果进上下文，但三路压缩（单轮轨迹/跨轮历史/累计摘要）用的摘要 prompt 原先没有任何保真要求——脚注会被当作过程性叙述省略，长会话几次压缩后父模型即丢失全部 agent_id，接续变“有钥匙孔、没钥匙”。两处补强：
+
+- **摘要保真**：压缩 prompt（`_summary_prompt_text`，三路 scope 共用）加保真指令——来源中的子智能体标识行必须逐条原样保留；精简模式明确其为例外（不属于可省略的过程叙述）；累计/分段合并 prompt 把“子智能体标识行”列入继承清单。prompt 组装已抽成独立函数，`test/test_compaction_sub_agent_fidelity.py`（9 项）断言各 scope/模式/合并分支均含保真句。注：保真依赖压缩模型听话（约九成可靠），极端截断仍可能丢——`sub_agent_list` 是不依赖模型的兜底。
+- **`sub_agent_list` 工具**：无参数，实时读盘列出会话内可接续的子智能体（id/状态/调用次数/累计轮次/更新时间/任务首行/计划进度/累计 token），按更新倒序，最多 50 条，损坏文件跳过计数。随 `sub_agent` 自动捆绑启用（同 `list_files`/`poll_command` 口径），不单独出现在勾选列表；子任务白名单剔除（子不能查/接续兄弟）；空列表返回明确 hint。父循环内联分支执行（`chat_factory`），`is_builtin_tool` 覆盖，参数校验走 schema（空对象）。前端：工具图标复用子任务图标、中文名“子智能体列表”、`isBuiltinToolName` 覆盖，勾选描述注明捆绑关系。

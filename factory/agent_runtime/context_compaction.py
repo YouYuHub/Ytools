@@ -698,6 +698,57 @@ def _sse_frame_payload(chunk: Any) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _summary_prompt_text(*, scope, output_tokens, source_tokens_hint, concise,
+                         _source_part=None, _summarize_segments=False):
+    """压缩 prompt 组装（独立函数以便单测断言保真指令；语义与内联版一致）。"""
+    prompt = (
+        f"你是{scope}压缩器。请把用户任务、已确认事实、关键数值、路径、错误信息、"
+        "工具执行结论以及仍需继续的事项压缩为后续模型可直接使用的中文备忘。\n"
+        "输出时尽量按以下标题分段组织，没有对应内容的段落整体省略，标题必须原样使用：\n"
+        "【任务目标】- 当前正在完成的任务目标\n"
+        "【已完成工作】- 已完成的关键步骤与结果\n"
+        "【关键设计决定】- 关键决策及选择原因（例如选定某方案/路径/工具的原因）\n"
+        "【未解决问题】- 仍需继续、受阻或下一步要做的事项\n"
+        "【重要文件】- 涉及的关键文件/路径及其作用\n"
+        "段落内使用短项目符号。只输出普通文本，不要输出 JSON、XML、代码围栏或任何固定数据结构。\n"
+        "工具原始输出很长时，只保留会影响后续决策的结果、证据、错误和下一步。\n"
+        "如果来源中包含形如 `[sub_agent_id=agent_xxx | ...]` 的子智能体标识行，必须逐条原样保留在摘要中"
+        "（这是后续用 sub_agent(agent_id=...) 接续子任务的唯一凭证，改写或省略会导致无法接续；不要合并改写 ID 本身）。\n"
+        f"输出规模：本次输入约 {source_tokens_hint} tokens，你最多可写 {output_tokens} tokens 的摘要。"
+    )
+    if concise:
+        prompt += (
+            "**只保留核心内容，尽量精简**：任务目标、关键结论与决定、"
+            "必要的文件路径/命令/参数、未完成事项；省略过程性叙述、重复内容、"
+            "可推导的中间细节与失败尝试的完整报错，条目尽量短。"
+            "目标是让后续模型知道「在做什么、做到哪、下一步做什么」即可。"
+            "例外：子智能体标识行（`[sub_agent_id=...]`）不属于可省略的过程叙述，必须原样保留。"
+        )
+    else:
+        prompt += (
+            "在预算内尽量保留可核验细节（精确路径、文件名、行号、命令、参数、数值、"
+            "报错原文、函数/变量名、接口与字段名、已完成与未完成的明确边界），"
+            "宁可多写也不要为了简短而抹掉这些细节；确实没有信息量的寒暄、重复过程可省略。"
+        )
+    if scope == "累计历史摘要" and _source_part is None:
+        prompt += (
+            "这是已有累计摘要与新增历史的合并任务：必须继承已有摘要中仍有效的事实、"
+            "设计决定、文件路径、子智能体标识行和未解决事项，同时吸收新增内容；不要只输出新增部分。"
+        )
+    if _source_part is not None:
+        part_index, part_count = _source_part
+        prompt += (
+            f"当前是超长来源的第 {part_index}/{part_count} 段，不是完整会话。"
+            "只记录本段有明确依据的信息，不要推断整个任务已完成，也不要补造其他段的内容。"
+        )
+    if _summarize_segments:
+        prompt += (
+            "输入由同一来源的连续分段摘要组成。合并时去除重复，保留每段独有的事实、"
+            "数值、路径、决定、子智能体标识行和未完成事项；不能因后段内容覆盖前段而遗漏仍有效的信息。"
+        )
+    return prompt
+
+
 async def summarize_context_text(
     source_text: str,
     tool_request: ChatLLMRequest,
@@ -744,48 +795,9 @@ async def summarize_context_text(
     # 精简模式：设了历史压缩目标（或调用方显式要求）时，只保留核心内容——
     # 目标是压低后续单次输入成本，细节让位于"够用即可"。
     concise = resolve_history_target_tokens(settings) > 0 if concise is None else bool(concise)
-    prompt = (
-        f"你是{scope}压缩器。请把用户任务、已确认事实、关键数值、路径、错误信息、"
-        "工具执行结论以及仍需继续的事项压缩为后续模型可直接使用的中文备忘。\n"
-        "输出时尽量按以下标题分段组织，没有对应内容的段落整体省略，标题必须原样使用：\n"
-        "【任务目标】- 当前正在完成的任务目标\n"
-        "【已完成工作】- 已完成的关键步骤与结果\n"
-        "【关键设计决定】- 关键决策及选择原因（例如选定某方案/路径/工具的原因）\n"
-        "【未解决问题】- 仍需继续、受阻或下一步要做的事项\n"
-        "【重要文件】- 涉及的关键文件/路径及其作用\n"
-        "段落内使用短项目符号。只输出普通文本，不要输出 JSON、XML、代码围栏或任何固定数据结构。\n"
-        "工具原始输出很长时，只保留会影响后续决策的结果、证据、错误和下一步。\n"
-        f"输出规模：本次输入约 {source_tokens_hint} tokens，你最多可写 {output_tokens} tokens 的摘要。"
-    )
-    if concise:
-        prompt += (
-            "**只保留核心内容，尽量精简**：任务目标、关键结论与决定、"
-            "必要的文件路径/命令/参数、未完成事项；省略过程性叙述、重复内容、"
-            "可推导的中间细节与失败尝试的完整报错，条目尽量短。"
-            "目标是让后续模型知道「在做什么、做到哪、下一步做什么」即可。"
-        )
-    else:
-        prompt += (
-            "在预算内尽量保留可核验细节（精确路径、文件名、行号、命令、参数、数值、"
-            "报错原文、函数/变量名、接口与字段名、已完成与未完成的明确边界），"
-            "宁可多写也不要为了简短而抹掉这些细节；确实没有信息量的寒暄、重复过程可省略。"
-        )
-    if scope == "累计历史摘要" and _source_part is None:
-        prompt += (
-            "这是已有累计摘要与新增历史的合并任务：必须继承已有摘要中仍有效的事实、"
-            "设计决定、文件路径和未解决事项，同时吸收新增内容；不要只输出新增部分。"
-        )
-    if _source_part is not None:
-        part_index, part_count = _source_part
-        prompt += (
-            f"当前是超长来源的第 {part_index}/{part_count} 段，不是完整会话。"
-            "只记录本段有明确依据的信息，不要推断整个任务已完成，也不要补造其他段的内容。"
-        )
-    if _summarize_segments:
-        prompt += (
-            "输入由同一来源的连续分段摘要组成。合并时去除重复，保留每段独有的事实、"
-            "数值、路径、决定和未完成事项；不能因后段内容覆盖前段而遗漏仍有效的信息。"
-        )
+    prompt = _summary_prompt_text(
+        scope=scope, output_tokens=output_tokens, source_tokens_hint=source_tokens_hint,
+        concise=concise, _source_part=_source_part, _summarize_segments=_summarize_segments)
     max_input_tokens = resolve_config_max_input_tokens(model_config)
     source_budget = max(
         256,

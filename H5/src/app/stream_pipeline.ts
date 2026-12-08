@@ -502,10 +502,15 @@
     }
 
     function handleSubAgentEvent(data: any): void {
+      // 路由主键是父级 tool_call id：同一 agent_id 接续多次时各自独立成块；
+      // agent_id 仅作缺 call id 的回退。start 携带新 call id 时一律建新块，
+      // 不能复用 agentById 命中的旧（已 done）块，否则两次执行混在同一张卡片上。
       let block = null;
-      if (data.agent_id && agentById.has(data.agent_id)) block = agentById.get(data.agent_id);
-      if (!block && data.parent_tool_call_id && agentByCall.has(data.parent_tool_call_id)) {
+      if (data.parent_tool_call_id && agentByCall.has(data.parent_tool_call_id)) {
         block = agentByCall.get(data.parent_tool_call_id);
+      }
+      if (!block && data.phase !== "start" && data.agent_id && agentById.has(data.agent_id)) {
+        block = agentById.get(data.agent_id);
       }
       if (!block) {
         block = { ui: App.buildSubAgentBlock(sessionId), callId: "", agentId: "", done: false };
@@ -587,7 +592,8 @@
             tb.name = approval.tool; tb.ui.setName(approval.tool);
             if (tb.ui.bindPermission) tb.ui.bindPermission({ sessionId: sessionId, toolCallId: approval.tool_call_id, round: approval.round, taskId: approval.task_id });
           } else {
-            let block = agentById.get(approval.agent_id) || agentByCall.get(approval.parent_tool_call_id);
+            let block = (approval.parent_tool_call_id && agentByCall.get(approval.parent_tool_call_id))
+              || agentById.get(approval.agent_id);
             if (!block) {
               block = { ui: App.buildSubAgentBlock(sessionId), callId: approval.parent_tool_call_id || "", agentId: approval.agent_id, done: false };
               agentBlocksAll.push(block); hasStage = true; appendStage(block.ui.wrap);
@@ -935,8 +941,9 @@
         // 此处仅在块尾追加引用条；无块可挂时降级为普通工具块
         if (tr.function_name === "sub_agent") {
           const info = tr.sub_agent || null;
-          let block = (info && info.agent_id ? agentById.get(info.agent_id) : null)
-            || agentByCall.get(tr.tool_call_id);
+          // 调用 ID 优先：同一 agent 接续多次时，每次 tool_return 必须挂回自己的块
+          let block = agentByCall.get(tr.tool_call_id)
+            || (info && info.agent_id ? agentById.get(info.agent_id) : null);
           if (block) {
             if (tr.arguments) block.ui.setDispatchInput(tr.arguments);
             if (!block.ui.isDone()) block.ui.finalizeInterrupted();

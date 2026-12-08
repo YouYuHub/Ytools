@@ -2453,6 +2453,15 @@ class ChatMemoryManager:
             self._invalidate_remote_history(meta, "历史轮次已删除")
             meta = _recompute_meta_from_entries(self.session_id, meta, remaining_entries)
             _write_meta_and_entries(self._file_path, meta, remaining_entries)
+            # 子智能体状态联动回滚：truncate 丢弃 >= 起始轮的快照并恢复旧态；
+            # single 丢弃 == 该轮的快照并下移后续键。失败只告警（历史删除本身已成功，
+            # 残留状态至多让接续看到已删轮次的工作，不影响主流程）。
+            sub_agent_rollback = {"restored": [], "deleted": [], "dropped_snapshots": 0}
+            try:
+                from memory.sub_agent_store import rollback_on_delete_rounds
+                sub_agent_rollback = rollback_on_delete_rounds(self.session_id, start_round, mode)
+            except Exception as exc:
+                logger.warning(f"子智能体状态回滚失败（会话 {self.session_id}）: {exc}")
             return {
                 "state": "succeed",
                 "mode": mode,
@@ -2462,6 +2471,7 @@ class ChatMemoryManager:
                 "planned_files": planned_files,
                 "removed_rounds": len(planned_rounds),
                 "files_cleanup": files_cleanup,
+                "sub_agent_rollback": sub_agent_rollback,
                 "meta_after": meta,
                 "usage_after": meta.get("usage", {}),
             }
@@ -4056,6 +4066,10 @@ class ChatMemoryManager:
             if sidecar.exists():
                 _delete_path_with_retry(sidecar)
                 deleted_parts.append(f"侧车 {sidecar.name}")
+        sub_agents_dir = _sidecar_dir(chat_history_file) / "sub_agents"
+        if sub_agents_dir.exists():
+            _delete_path_with_retry(sub_agents_dir, recursive=True)
+            deleted_parts.append("子智能体接续状态")
         from memory.storage_layout import files_path
         upload_dir = files_path(HISTORY_ROOT, session_id)
         if upload_dir.exists():
@@ -4842,6 +4856,14 @@ def _retire_import_sidecars(file_path):
                     target = _sidecar_dir(file_path) / (file_path.name + suffix + ".import-old-" + uuid.uuid4().hex)
                     os.replace(source, target)
                     moved.append((source, target))
+        # 子智能体接续状态与历史事件一一对应：导入的新历史没有这些调用，
+        # 旧 sub_agents/ 若残留会被误接续（agent_id 碰巧相同），同样作废。
+        # （导出包本就不含 sidecars，导入会话天然从零开始。）
+        sub_agents_dir = _sidecar_dir(file_path) / "sub_agents"
+        if sub_agents_dir.is_dir():
+            target = _sidecar_dir(file_path) / ("sub_agents.import-old-" + uuid.uuid4().hex)
+            os.replace(sub_agents_dir, target)
+            moved.append((sub_agents_dir, target))
         yield
     except Exception:
         for source, target in reversed(moved):
@@ -4850,7 +4872,11 @@ def _retire_import_sidecars(file_path):
     else:
         for _source, target in moved:
             try:
-                target.unlink(missing_ok=True)
+                if target.is_dir() and not target.is_symlink():
+                    import shutil
+                    shutil.rmtree(target, ignore_errors=False)
+                else:
+                    target.unlink(missing_ok=True)
             except OSError:
                 logger.warning("导入已完成，旧侧车清理失败：%s", target)
 

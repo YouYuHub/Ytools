@@ -20,6 +20,7 @@
 from chat.protocols import supports_model, normalize_api_type
 from chat.protocols import native_store
 import asyncio
+import copy
 from pathlib import Path
 import json
 import re
@@ -143,6 +144,10 @@ class SubAgentContext:
     # 模型可见名称到 MCP 原始工具名的映射，供子任务调用时还原协议名称。
     tool_original_names: Dict[str, str] = field(default_factory=dict)
     reply_token_budget: int = 0
+    # 接续派发（sub_agent 传 agent_id）：True 时 resume_state 为上次落盘状态，
+    # Runner 从中恢复 messages/todo/协议上下文后，把本次 task 作为新 user 消息追加续跑。
+    is_resume: bool = False
+    resume_state: dict[str, Any] | None = None
 
     def stop_requested(self) -> bool:
         """本子任务是否被要求停止（父级停止 或 取消令牌置位）。"""
@@ -491,6 +496,11 @@ class SubAgentRunner:
             from memory.permission_store import load_checkpoint
             self._permission_resume = load_checkpoint(self.permission_runtime.id, context.agent_id)
             if self._permission_resume:
+                # 接续派发复用 agent_id：同任务内上次调用的挂起检查点可能残留，
+                # 必须按 parent_tool_call_id 归属校验，不匹配说明是上次调用的残留，丢弃。
+                if self._permission_resume.get("parent_tool_call_id") != context.parent_tool_call_id:
+                    self._permission_resume = None
+            if self._permission_resume:
                 self.messages = self._permission_resume["messages"][:-1]
                 self.rounds = self._permission_resume["rounds"] - 1
                 self._seq = self._permission_resume["seq"] - 1
@@ -529,6 +539,254 @@ class SubAgentRunner:
         self._vision_enabled: bool | None = getattr(
             context, "parent_vision_enabled", None
         )
+        # 接续累计基线（本次调用内计数器从 0 起按增量预算；落盘时基线+增量合并为累计视图）
+        self._rounds_total_base = 0
+        self._active_seconds_base = 0.0
+        self._usage_total_base: dict[str, Any] = {}
+        self._resumed_invocation = 0
+        self._resumed_status: str | None = None
+        self._resume_protocol_gated = False
+        self._restored_source_key: str | None = None
+        self._restored_api_type: str | None = None
+        self._restored_responses_seen_ids: list[str] | None = None
+        self._restored_provider_state: Any = None
+        self._last_source_key: str | None = None
+        if context.is_resume and isinstance(context.resume_state, dict):
+            self._restore_persisted_state(context.resume_state)
+
+    def _restore_persisted_state(self, state: dict[str, Any]) -> None:
+        """接续恢复：从上次落盘状态重建可续跑运行态（docs/sub_agent_v1.md §接续）。
+
+        - messages：深拷贝 + 工具调用配对修复（上次若因 stopped/timeout/error
+          退出，末尾可能有孤立 assistant(tool_calls)，直接发上游会被 400 拒绝）；
+        - 本次 task 作为新 user 消息追加到末尾（子模型看到完整历史 + 增量目标）；
+        - todo：父级本次显式传了 todo 则替换（并重新注入计划提示），否则沿用恢复值；
+        - rounds/计时/用量按“本次增量”从零起计，落盘时与基线合并为累计视图；
+        - 协议上下文（responses seen_ids / provider_state）暂存，待 _run_inner
+          解析出本次实际模型配置后再做源一致性门控（模型/协议变了就回退纯本地重放）。
+        - 同一次调用的审批挂起重放优先：如果 _permission_resume 有效（本次调用
+          中途挂起后正在重试），消息/计划沿用检查点精确重放，本函数只补累计基线
+          （挂起时不写 sidecar，重试读到的仍是上一次调用结束态，计数不双计）。
+        """
+        from factory.agent_runtime.chat_runtime import sanitize_tool_call_pairing
+        if self._permission_resume:
+            self._rounds_total_base = int(state.get("rounds_total") or 0)
+            try:
+                self._active_seconds_base = max(0.0, float(state.get("active_seconds_total") or 0))
+            except (TypeError, ValueError):
+                self._active_seconds_base = 0.0
+            base_usage = state.get("usage_total")
+            self._usage_total_base = copy.deepcopy(base_usage) if isinstance(base_usage, dict) else {}
+            self._resumed_invocation = int(state.get("invocation_count") or 0) + 1
+            self._resumed_status = state.get("status")
+            for ref in state.get("task_media_references") or []:
+                if isinstance(ref, str) and ref.startswith("media://"):
+                    self.task_media_references.add(ref)
+            return
+        restored = copy.deepcopy(state.get("messages") or [])
+        try:
+            restored, _dropped = sanitize_tool_call_pairing(restored)
+        except Exception as exc:
+            logger.warning(f"子任务接续配对修复失败（agent_id={self.context.agent_id}）: {exc}")
+        # 恢复的消息必须以 system 开头（落盘时保证；防御旧/坏数据）
+        if not restored or not isinstance(restored[0], dict) or restored[0].get("role") != "system":
+            raise ValueError(f"子智能体 {self.context.agent_id} 的历史状态缺少系统提示，已拒绝接续")
+        self.messages = restored
+        self.todo = copy.deepcopy(state.get("todo") or [])
+        self._todo_touched = bool(state.get("todo_touched"))
+        if self.context.initial_todo is not None:
+            # 本次显式传了新计划：替换旧计划并重新注入提示（旧提示消息先清理，避免新旧混杂）
+            self.messages = [m for m in self.messages if not (isinstance(m, dict) and m.get("_todo_initial_hint"))]
+            self.todo = list(self.context.initial_todo)
+            self._todo_touched = False
+            todo_hint = _format_initial_todo_hint(self.todo)
+            if todo_hint:
+                self.messages.append({"role": "user", "content": todo_hint, "_internal": True, "_todo_initial_hint": True})
+        # 本次增量任务：作为新 user 消息追加（恢复的 context_item_id 保留，
+        # 新消息的 id 由 responses assign_ids 在首次请求时补齐）
+        self.messages.append({"role": "user", "content": self.context.task})
+        self._rounds_total_base = int(state.get("rounds_total") or 0)
+        try:
+            self._active_seconds_base = max(0.0, float(state.get("active_seconds_total") or 0))
+        except (TypeError, ValueError):
+            self._active_seconds_base = 0.0
+        base_usage = state.get("usage_total")
+        self._usage_total_base = copy.deepcopy(base_usage) if isinstance(base_usage, dict) else {}
+        self._resumed_invocation = int(state.get("invocation_count") or 0) + 1
+        self._resumed_status = state.get("status")
+        self._restored_source_key = state.get("source_key")
+        self._restored_api_type = state.get("api_type")
+        seen = state.get("responses_seen_ids")
+        self._restored_responses_seen_ids = list(seen) if isinstance(seen, list) else None
+        self._restored_provider_state = copy.deepcopy(state.get("active_provider_state"))
+        # 媒体白名单：历史引用 ∪ 本次 task 引用（剥离占位符里提到的引用可重新读取）
+        for ref in state.get("task_media_references") or []:
+            if isinstance(ref, str) and ref.startswith("media://"):
+                self.task_media_references.add(ref)
+        restored_refs = state.get("read_media_injected_refs")
+        if isinstance(restored_refs, list):
+            self.read_media_injected_refs = {r for r in restored_refs if isinstance(r, str)}
+        # 文件读指纹：作为本轮 SubAgentFileAccess 的初始基线（setdefault，不覆盖
+        # 同批更新鲜的读取；写时 expected_hash 校验仍会拦截过期基线并提示重读）
+        file_reads = state.get("file_reads")
+        access = getattr(self.context, "file_access", None)
+        if isinstance(file_reads, dict) and access is not None and hasattr(access, "files"):
+            try:
+                with access.lock:
+                    for path, content_hash in file_reads.items():
+                        if not isinstance(path, str) or not isinstance(content_hash, str):
+                            continue
+                        entry = access.files.setdefault(path, {"reads": {}})
+                        entry.setdefault("reads", {}).setdefault(self.context.agent_id, content_hash)
+            except Exception as exc:
+                logger.warning(f"子任务接续注入文件读基线失败（agent_id={self.context.agent_id}）: {exc}")
+
+    def _gate_resumed_protocol_state(self, model_config: dict[str, Any] | None) -> None:
+        """接续协议门控（_run_inner 解析出本次模型配置后调用一次）。
+
+        - 计算本次 source_key（模型/端点/账户身份），与恢复值比对；
+        - 一致：恢复 responses seen_ids（远端 previous_response_id 链不断）与
+          provider_state（原生回放不断）；若远端有上次中断遗留的未确认请求
+          （pending_request_ref），先 invalidate 回退本地重建，避免恢复报错；
+        - 不一致/缺失：剥离恢复消息中的 provider_state 并丢弃 seen_ids，
+          本次按纯本地上下文重放（各协议既有回退路径天然支持）。
+        """
+        if self._resume_protocol_gated or not self._resumed_invocation:
+            return
+        self._resume_protocol_gated = True
+        try:
+            from chat.protocols.responses_store import source_key, load_state, invalidate
+        except Exception as exc:
+            logger.warning(f"子任务接续协议门控不可用，回退本地重放: {exc}")
+            self._restored_responses_seen_ids = None
+            self._restored_provider_state = None
+            return
+        current_key = None
+        try:
+            current_key = source_key(model_config or {}) if isinstance(model_config, dict) else None
+        except Exception:
+            current_key = None
+        current_api = normalize_api_type((model_config or {}).get("apiType")) if isinstance(model_config, dict) else None
+        try:
+            restored_api = normalize_api_type(self._restored_api_type) if self._restored_api_type else None
+        except Exception:
+            restored_api = self._restored_api_type
+        match = bool(current_key and self._restored_source_key and current_key == self._restored_source_key
+                     and (not restored_api or not current_api or current_api == restored_api))
+        if not match:
+            for message in self.messages:
+                if isinstance(message, dict):
+                    message.pop("provider_state", None)
+            self._restored_responses_seen_ids = None
+            self._restored_provider_state = None
+            self._active_provider_state = None
+            return
+        self._active_provider_state = self._restored_provider_state
+        if self._restored_responses_seen_ids is not None and current_api == "responses":
+            scope = "sub_agent:" + self.context.agent_id
+            try:
+                pending = (load_state(self.context.session_id, scope) or {}).get("pending_request_ref")
+            except Exception:
+                pending = None
+            if pending:
+                try:
+                    invalidate(self.context.session_id, "子任务接续：上次运行中断在请求中，按本地上下文重建链", scope)
+                except Exception as exc:
+                    logger.warning(f"子任务接续远端链重置失败: {exc}")
+                self._restored_responses_seen_ids = None
+                return
+            self._responses_context = {"scope": scope, "turn_uid": uuid.uuid4().hex,
+                                       "seen_ids": list(self._restored_responses_seen_ids), "initialized": True}
+
+    def _build_persisted_state(self) -> dict[str, Any]:
+        """组装本次结束时的可续跑状态（含本轮快照；调用方负责写盘）。"""
+        from factory.agent_runtime.chat_runtime import sanitize_tool_call_pairing
+        from memory.sub_agent_store import strip_media_for_persist
+        messages = copy.deepcopy(self.messages)
+        try:
+            messages, _dropped = sanitize_tool_call_pairing(messages)
+        except Exception as exc:
+            logger.warning(f"子任务落盘配对修复失败（agent_id={self.context.agent_id}）: {exc}")
+        messages, media_refs = strip_media_for_persist(messages)
+        try:
+            from factory.agent_runtime.builtin_tools import collect_injected_media_keys
+            live_keys = collect_injected_media_keys(messages)
+        except Exception:
+            live_keys = set()
+        # 剥离掉的媒体 key 不再占去重名额（模型可重新读取）；白名单保留引用
+        injected_refs = sorted(set(self.read_media_injected_refs) & set(live_keys))
+        whitelist = sorted(set(self.task_media_references) | set(media_refs))
+        usage_total: dict[str, Any] = copy.deepcopy(self._usage_total_base)
+        try:
+            current_usage: dict[str, Any] = {}
+            self.usage_accumulator.merge_to(current_usage, _merge_usage_values)
+            _merge_usage_values(usage_total, current_usage)
+        except Exception as exc:
+            logger.warning(f"子任务用量累计失败（agent_id={self.context.agent_id}）: {exc}")
+        file_reads: dict[str, str] = {}
+        access = getattr(self.context, "file_access", None)
+        if access is not None and hasattr(access, "files"):
+            try:
+                with access.lock:
+                    for path, entry in (access.files or {}).items():
+                        content_hash = (entry or {}).get("reads", {}).get(self.context.agent_id)
+                        if isinstance(path, str) and isinstance(content_hash, str):
+                            file_reads[path] = content_hash
+            except Exception as exc:
+                logger.warning(f"子任务文件读指纹收集失败（agent_id={self.context.agent_id}）: {exc}")
+        prior = self.context.resume_state if isinstance(self.context.resume_state, dict) else {}
+        snapshots = copy.deepcopy(prior.get("snapshots_by_round") or {})
+        created_round = prior.get("created_parent_round", self.context.parent_round_number)
+        try:
+            created_round = int(created_round)
+        except (TypeError, ValueError):
+            created_round = self.context.parent_round_number
+        state = {
+            "agent_id": self.context.agent_id,
+            "session_id": self.context.session_id,
+            "status": self._status,
+            "created_at": prior.get("created_at") or self.started_at,
+            "updated_at": now_str(),
+            "created_parent_round": created_round,
+            "saved_parent_round": self.context.parent_round_number,
+            "invocation_count": int(prior.get("invocation_count") or 0) + 1,
+            "messages": messages,
+            "todo": copy.deepcopy(self.todo),
+            "todo_touched": self._todo_touched,
+            "rounds_total": self._rounds_total_base + self.rounds,
+            "active_seconds_total": round(self._active_seconds_base + self.active_seconds(), 1),
+            "usage_total": usage_total,
+            "api_type": getattr(self, "_api_type", None),
+            "source_key": self._last_source_key,
+            "responses_seen_ids": list((self._responses_context or {}).get("seen_ids") or []),
+            "active_provider_state": copy.deepcopy(self._active_provider_state),
+            "task_media_references": whitelist,
+            "read_media_injected_refs": injected_refs,
+            "file_reads": file_reads,
+        }
+        snapshot = copy.deepcopy(state)
+        snapshots[str(self.context.parent_round_number)] = snapshot
+        state["snapshots_by_round"] = snapshots
+        return state
+
+    def _persist_state(self) -> None:
+        """结束时写回可续跑状态；任何失败只告警，绝不影响本次结果交付。
+
+        审批挂起时跳过：本次调用会被重试回放，现在落盘会被重试结束时覆盖，
+        还会让累计计数双计（挂起前部分轮次既在 sidecar 基线里，又在回放计数里）。
+        """
+        try:
+            if self.permission_runtime:
+                from memory.permission_store import task
+                if task(self.permission_runtime.id)["state"] == "suspended":
+                    return
+        except Exception:
+            pass
+        try:
+            from memory.sub_agent_store import save_state
+            save_state(self.context.session_id, self.context.agent_id, self._build_persisted_state())
+        except Exception as exc:
+            logger.warning(f"子任务状态落盘失败（agent_id={self.context.agent_id}），本次仍可交付但无法接续: {exc}")
 
     def begin_execution(self) -> None:
         if self._execution_started:
@@ -635,6 +893,10 @@ class SubAgentRunner:
             timeout_seconds=self.context.timeout_seconds,
             queued=queued,
             model=describe_sub_agent_model(),
+            # 接续标识：前端据此显示“接续 · 第 N 次执行”，卡片仍按 parent_tool_call_id 独立成块
+            resumed=bool(self._resumed_invocation),
+            invocation=self._resumed_invocation or 1,
+            resumed_status=self._resumed_status,
         )
 
     async def _emit_done(self, status: str, final_reply: str, error: str | None) -> None:
@@ -648,6 +910,8 @@ class SubAgentRunner:
             status=status,
             final_reply=final_reply,
             rounds=self.rounds,
+            rounds_total=self._rounds_total_base + self.rounds,
+            invocation=self._resumed_invocation or 1,
             usage_total=usage_total,
             error=error,
             ended_at=now_str(),
@@ -804,6 +1068,11 @@ class SubAgentRunner:
             actual_config = model_config or require_default_chat_config()
         except Exception:
             actual_config = {}
+        try:
+            from chat.protocols.responses_store import source_key as _responses_source_key
+            self._last_source_key = _responses_source_key(actual_config) if isinstance(actual_config, dict) else None
+        except Exception:
+            pass
         if self.permission_runtime:
             self.permission_runtime.bind_config(ctx.agent_id, {"model": actual_config, "servers": ctx.tool_servers, "tools": ctx.tools})
         self._api_type = normalize_api_type(actual_config.get("apiType"))
@@ -1000,7 +1269,11 @@ class SubAgentRunner:
         except Exception:
             media_config = {}
         if self.permission_runtime:
-            self.permission_runtime.bind_config(ctx.agent_id, {"model": media_config, "servers": ctx.tool_servers, "tools": ctx.tools})
+            # 配置指纹键带上父调用 ID：接续复用 agent_id 时各次调用的工具快照可能不同，
+            # 裸 agent_id 会误报“模型或工具配置已变化”；同一次调用重试时键稳定，比对仍然有效。
+            self.permission_runtime.bind_config(
+                ctx.agent_id + ":" + (ctx.parent_tool_call_id or ""),
+                {"model": media_config, "servers": ctx.tool_servers, "tools": ctx.tools})
         self.read_media_injected_refs = collect_injected_media_keys(limit_media_messages(self.messages, media_config)[0])
         self._responses_media_calls = {}
         known_tool_names = list(ctx.tool_servers.keys())
@@ -1333,6 +1606,8 @@ class SubAgentRunner:
         finally:
             heartbeat.cancel()
             await asyncio.gather(heartbeat, return_exceptions=True)
+            # 接续状态落盘（正常/错误/停止/超时/中断全覆盖；CancelledError 重抛前也会执行）
+            self._persist_state()
             from util.mcp_client import close_persistent_mcp_clients
             await asyncio.to_thread(
                 close_persistent_mcp_clients, f"sub_agent:{self.context.agent_id}"
@@ -1357,18 +1632,38 @@ class SubAgentRunner:
             if model_config is not None
             else resolve_model_max_input_tokens(default=8192)
         )
+        # 接续协议门控：按本次实际模型配置决定是否沿用恢复的远端链/原生回放
+        # （模型或协议变了就剥离 provider_state、丢弃 seen_ids，回退纯本地重放）
+        self._gate_resumed_protocol_state(model_config if isinstance(model_config, dict) else None)
         estimated = estimate_send_context_tokens(self.messages, visible_tools)
         if window > 0 and estimated > window and not any(m.get("role") == "tool" for m in self.messages):
-            detail = (
-                f"子任务上下文预估 {estimated} tokens 超过模型窗口 {window}："
-                "任务描述过长或注入工具过多，请父智能体精简 task 后重新派发"
-            )
-            self._status = "error"
-            self._error = detail
-            self._final_reply = detail
-            await self._emit_start()
-            await self._emit_done("error", detail, detail)
-            return self._make_result()
+            if self._resumed_invocation:
+                # 接续历史 + 新 task 超窗：先压一次，压完仍超才报错——直接拒绝会逼
+                # 父模型放弃接续（历史无法“精简 task”解决，只能压缩）。
+                try:
+                    probe = self._build_request(_parameter)
+                    probe.wire_protocol, probe.protocol_config = getattr(self, "_api_type", None), model_config
+                    pressed = await compact_active_round_context_if_needed(
+                        self.messages, probe,
+                        settings=replace(load_context_compaction_settings(), input_window_override=window))
+                    if pressed.triggered:
+                        self.messages = pressed.messages
+                        if pressed.usage:
+                            self.usage_accumulator.collect({"id": "sub_resume_compact_" + uuid.uuid4().hex, "usage": pressed.usage})
+                        estimated = estimate_send_context_tokens(self.messages, visible_tools)
+                except Exception as exc:
+                    logger.warning(f"子任务接续预压缩失败（agent_id={ctx.agent_id}）: {exc}")
+            if estimated > window:
+                detail = (
+                    f"子任务上下文预估 {estimated} tokens 超过模型窗口 {window}："
+                    "任务描述过长或注入工具过多，请父智能体精简 task 后重新派发"
+                )
+                self._status = "error"
+                self._error = detail
+                self._final_reply = detail
+                await self._emit_start()
+                await self._emit_done("error", detail, detail)
+                return self._make_result()
         await self._emit_start()
         compaction_settings = replace(load_context_compaction_settings(), input_window_override=window)
         oversized_threshold = resolve_oversized_result_token_threshold(compaction_settings)
@@ -1948,7 +2243,7 @@ class SubAgentRunner:
                     break
         if recent_tools:
             parts.append("最近工具执行反馈（供核对实际进展）：\n" + "\n".join(reversed(recent_tools)))
-        parts.append("请父智能体基于以上进展决定：重派子任务、换路径，或直接向用户说明。")
+        parts.append("请父智能体基于以上进展决定：传本次 sub_agent_id 接续子任务、另派新任务、换路径，或直接向用户说明。")
         return "\n".join(parts)
 
     def _make_result(self) -> SubAgentResult:
@@ -1989,6 +2284,24 @@ class SubAgentRunner:
 # 并发编排（父循环入口）
 # ---------------------------------------------------------------------------
 _active_sub_agents: dict[tuple[str, str], tuple[SubAgentContext, asyncio.Task]] = {}
+
+
+def sub_agent_result_footer(agent_id: str, status: str, rounds: int, invocation: int) -> str:
+    """父模型可见的结果脚注：暴露接续身份 + 教接续写法（截断后追加，必达）。"""
+    return (
+        f"\n\n[sub_agent_id={agent_id} | status={status} | rounds={rounds} | invocation={invocation}]"
+        f"\n如需基于本次工作继续：sub_agent(agent_id=\"{agent_id}\", task=\"增量目标\")"
+    )
+
+
+def _checkpoint_result_key(context: SubAgentContext) -> str:
+    """审批任务内已完成子任务的结果缓存键：必须带上父调用 ID。
+
+    同一父任务内接续复用 agent_id 时，裸 agent_id 键会被后一次调用覆盖，
+    任务重试回放会把第 N 次的结果错配给第 1 次调用。父调用 ID 在重试回放中
+    稳定不变，命名空间化后既防串扰又不影响回放命中。
+    """
+    return "result:" + context.agent_id + ":" + (context.parent_tool_call_id or "")
 
 
 def request_sub_agent_stop(session_id: str, agent_id: str) -> bool:
@@ -2042,7 +2355,7 @@ async def run_sub_agent_batch(
     async def _run_one(context: SubAgentContext) -> dict[str, Any]:
         if context.permission_runtime:
             from memory.permission_store import load_checkpoint
-            completed_child = load_checkpoint(context.permission_runtime.id, "result:" + context.agent_id)
+            completed_child = load_checkpoint(context.permission_runtime.id, _checkpoint_result_key(context))
             if completed_child:
                 return completed_child
         runner = SubAgentRunner(context)
@@ -2054,7 +2367,9 @@ async def run_sub_agent_batch(
             "type": "function",
             "function": {
                 "name": SUB_AGENT_TOOL_NAME,
-                "arguments": json.dumps({"task": context.task}, ensure_ascii=False),
+                "arguments": json.dumps(
+                    {"task": context.task, **({"agent_id": context.agent_id} if context.is_resume else {})},
+                    ensure_ascii=False),
             },
         }
         async def execute():
@@ -2108,34 +2423,43 @@ async def run_sub_agent_batch(
                 result = runner._make_result()
             logger.info(f"子任务完成（agent_id={result.agent_id}, status={result.status}, "
                 f"rounds={result.rounds}）")
+            invocation = getattr(runner, "_resumed_invocation", 0) or 1
+            rounds_total = getattr(runner, "_rounds_total_base", 0) + result.rounds
             output = {
                 "index": context.parent_tool_index,
                 "tool_call": tool_call,
                 "tool_name": SUB_AGENT_TOOL_NAME,
-                "tool_args": {"task": context.task},
-                "result": result.final_reply,
+                "tool_args": {"task": context.task, **({"agent_id": context.agent_id} if context.is_resume else {})},
+                "result": result.final_reply + sub_agent_result_footer(
+                    result.agent_id, result.status, result.rounds, invocation),
                 "error": None,
                 "_sub_agent": {
                     "agent_id": result.agent_id,
                     "status": result.status,
                     "rounds": result.rounds,
+                    "rounds_total": rounds_total,
+                    "invocation": invocation,
+                    "resumed": bool(getattr(runner, "_resumed_invocation", 0)),
                     "usage_total": result.usage_total,
                 },
             }
             if context.permission_runtime:
                 await context.permission_runtime.retire_agent(context.agent_id)
-                context.permission_runtime.save("result:" + context.agent_id, output)
+                context.permission_runtime.save(_checkpoint_result_key(context), output)
             return output
         except Exception as exc:  # 子任务异常不外溢（CancelledError 为 BaseException，不在其中）
             logger.warning(f"子任务异常（agent_id={context.agent_id}）: {exc}")
+            prior = context.resume_state if isinstance(context.resume_state, dict) else {}
+            invocation = int(prior.get("invocation_count") or 0) + 1
             return {
                 "index": context.parent_tool_index,
                 "tool_call": tool_call,
                 "tool_name": SUB_AGENT_TOOL_NAME,
-                "tool_args": {"task": context.task},
-                "result": f"子任务执行失败：{exc}",
+                "tool_args": {"task": context.task, **({"agent_id": context.agent_id} if context.is_resume else {})},
+                "result": f"子任务执行失败：{exc}" + sub_agent_result_footer(
+                    context.agent_id, "error", 0, invocation),
                 "error": exc,
-                "_sub_agent": {"agent_id": context.agent_id, "status": "error"},
+                "_sub_agent": {"agent_id": context.agent_id, "status": "error", "invocation": invocation},
             }
         finally:
             if _active_sub_agents.get(key) is registered:

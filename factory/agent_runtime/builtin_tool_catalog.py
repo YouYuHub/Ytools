@@ -13,6 +13,7 @@ LIST_FILES_NAME = "list_files"
 READ_MEDIA_NAME = "read_media"
 READ_DOCUMENT_NAME = "read_document"
 SUB_AGENT_TOOL_NAME = "sub_agent"
+SUB_AGENT_LIST_TOOL_NAME = "sub_agent_list"
 RUN_COMMAND_NAME = "run_command"
 POLL_COMMAND_NAME = "poll_command"
 STOP_COMMAND_NAME = "stop_command"
@@ -90,13 +91,16 @@ ASK_USER_TOOL_DEFINITION = {'type': 'function',
 
 SUB_AGENT_TOOL_DEFINITION = {'type': 'function',
  'function': {'name': 'sub_agent',
-              'description': '派发独立子任务；同轮多个调用并发执行，只返回最终报告。子任务看不到对话历史，不能提问或再次派发；task 写全目标、路径、事实和限制。',
+              'description': '派发独立子任务；同轮多个调用并发执行，只返回最终报告。子任务看不到对话历史，不能提问或再次派发；task 写全目标、路径、事实和限制。传 agent_id 可接续该子智能体上次的状态继续（新 task 追加为一条用户消息；同批重复接续同一 agent_id 会被拒绝；id 丢失可用 sub_agent_list 查）。',
               'parameters': {'type': 'object',
                              'properties': {'task': {'type': 'string',
                                                      'maxLength': 20000,
-                                                     'description': '自包含任务：目标、验收标准、绝对路径、已知事实、限制和所需证据。'},
+                                                     'description': '自包含任务：目标、验收标准、绝对路径、已知事实、限制和所需证据。接续时写增量目标（承接上次工作继续），不必重复已完成的前置说明。'},
+                                            'agent_id': {'type': 'string',
+                                                         'maxLength': 72,
+                                                         'description': '可选：要接续的子智能体 ID（上次返回尾部的 sub_agent_id=agent_xxx）。不传则新建子智能体。'},
                                             'todo': {'type': 'array',
-                                                     'description': '可选初始计划。',
+                                                     'description': '可选初始计划；接续时不传则沿用上次计划，传入则替换旧计划。',
                                                      'maxItems': 20,
                                                      'items': {'type': 'object',
                                                                'properties': {'id': {'type': 'string',
@@ -116,6 +120,14 @@ SUB_AGENT_TOOL_DEFINITION = {'type': 'function',
                                                                'required': ['content', 'status'],
                                                                'additionalProperties': False}}},
                              'required': ['task'],
+                             'additionalProperties': False}}}
+
+
+SUB_AGENT_LIST_TOOL_DEFINITION = {'type': 'function',
+ 'function': {'name': 'sub_agent_list',
+              'description': '列出当前会话可接续的子智能体（id/状态/轮次/更新时间/任务首行/计划进度）。sub_agent 的结果脚注被压缩丢失后，用本工具找回 agent_id 再接续；随 sub_agent 自动启用，不单独勾选。',
+              'parameters': {'type': 'object',
+                             'properties': {},
                              'additionalProperties': False}}}
 
 

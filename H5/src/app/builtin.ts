@@ -39,7 +39,7 @@
     },
     {
       name: SUB_AGENT_TOOL_NAME,
-      description: "子智能体：父任务并发派发独立上下文的子任务（各自思考/工具轨迹完整展示在子任务块内，父模型只看最终回复）；受 .env 的 SUB_AGENT_* 限额控制",
+      description: "子智能体：父任务并发派发独立上下文的子任务（各自思考/工具轨迹完整展示在子任务块内，父模型只看最终回复）；受 .env 的 SUB_AGENT_* 限额控制；同时启用 sub_agent_list（列出可接续的子智能体）",
     },
     {
       name: WRITE_FILE_TOOL_NAME,
@@ -78,6 +78,7 @@
     todo_write: '<path d="M9 6h11M9 12h11M9 18h11"/><path d="m3 6 1.4 1.4L7 4.8M3 12h3M3 18h3"/>',
     ask_user: '<path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2v-5a7.5 7.5 0 1 1 17-4.5Z"/><path d="M10 9a2 2 0 1 1 3.4 1.4c-.9.8-1.4 1.1-1.4 2.1M12 15.5h.01"/>',
     sub_agent: '<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M12 7.5v4M12 11.5 5 15.5M12 11.5l7 4"/>',
+    sub_agent_list: '<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M12 7.5v4M12 11.5 5 15.5M12 11.5l7 4"/>',
     write_file: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-7"/><path d="M13 3v5h5M8 12h5M8 16h3M19 3v6M16 6h6"/>',
     edit_file: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h7"/><path d="M13 3v5h5M8 12h3M8 16h2"/><path d="m15 17 5.8-5.8a1.6 1.6 0 0 1 2.2 2.2L17.2 21H14v-3.2Z"/>',
     apply_patch: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M13 3v5h5"/><path d="M9 11v4M7 13h4M7 18h4"/>',
@@ -97,6 +98,7 @@
     todo_write: "改写计划",
     ask_user: "询问用户",
     sub_agent: "委派子智能体",
+    sub_agent_list: "子智能体列表",
     write_file: "写入文件",
     edit_file: "编辑文件",
     apply_patch: "应用补丁",
@@ -131,7 +133,7 @@
   }
 
   function isBuiltinToolName(name: any): boolean {
-    return name === READ_DOCUMENT_TOOL_NAME || name === "list_files" ||
+    return name === READ_DOCUMENT_TOOL_NAME || name === "list_files" || name === "sub_agent_list" ||
       BUILTIN_TOOLS.some(function (tool: any) { return tool.name === name; });
   }
 

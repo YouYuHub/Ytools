@@ -39,7 +39,7 @@ H5 客户端将执行阶段与连接状态分别记录：`[DONE]` 表示流正�
 - `reasoning_content` / `content`：思考与正文增量
 - `tool_calls`：工具调用增量（按 index 合并）
 - `tool_start`：工具开始执行事件，`{"tool_start": {"function_name", "arguments", "tool_call_id"}}`。模型参数生成完毕、即将调用时推送（内置与 MCP 工具统一覆盖；被拦截的未授权工具不推送）。前端据此把对应工具块置为"执行中"状态，填补"参数生成完毕→结果返回"之间的静默期。`tool_call_id`（additive，旧前端忽略）为该次调用的父级 tool_call id；对 `sub_agent` 派发，前端据此在子任务事件到达前预建子任务块
-- `tool_return`：工具执行结果 `{function_name, arguments, result}`；`sub_agent` 结果额外携带聚合字段 `sub_agent: {agent_id, status, rounds, usage_total}`（前端不渲染为普通工具气泡，而是在子任务块尾部显示"最终回复已返回父智能体"引用条）
+- `tool_return`：工具执行结果 `{function_name, arguments, result}`；`sub_agent` 结果额外携带聚合字段 `sub_agent: {agent_id, status, rounds, rounds_total, invocation, resumed, usage_total}`（异常回退路径为 `{agent_id, status: "error", invocation}`；前端不渲染为普通工具气泡，而是在子任务块尾部显示"最终回复已返回父智能体"引用条，接续执行附"（接续第 N 次执行）"）
 - `round_started`：任务启动后立即推送本轮最终轮次号 `{"round_started": {"round": N}}`（**仅普通发送**；编辑重发/回答插入分别改推 `target_round`/`insert_round` 帧，不重复推送；覆盖式回答截断可能改变轮次，事件统一推迟到截断后发送；失败路径不推送——前端走失败重载兜底；仅实时推送不落盘；**只带轮次号，不带 model**）。前端据此给本轮提问气泡就地补挂编辑/复制/删除操作行：上一轮任务正常完成后**无需重载会话**即可编辑/删除"最后一轮"（旧实现收尾不重载导致本轮没有操作入口，需切走会话再切回）。推送时同步记录到任务流（`live_round_no`），供回放标记携带——`round_started` 帧位于回放起点之前，附接消费端收不到，轮次号必须随回放标记下发
 - `round_model`：本轮生效聊天模型 `{"round_model": {"provider": <供应商名>, "name": <models.json 模型配置名>, "id": <实际请求 API 的模型 id>}}`（与轮次 JSONL 的 `chat_round.model` 字段同源，字段缺失项省略；任务启动时确定，用户在任务进行中切换模型不改写本轮）。**唯一下发通道**：普通发送/编辑重发/回答插入三条路径均在提问落盘后推送一次——`round_started` 帧只在普通发送路径推送（编辑重发/回答插入没有该帧），模型名放那里会丢，故统一由本帧承载；前端据此在本轮 usage 行显示「模型 provider/name」。推送时同步记录到任务流（`live_round_model`），供回放标记携带（本帧位于回放起点之前，附接消费端收不到）
 - `replay`（**回放标记**，附接/刷新重连时先于事件回放推送一帧）：`{"replay": true, "question_text": <本轮提问纯文本>, "question_parts": <提问原始 content 部件列表，多模态含 media:// 引用；纯文本归一为单个 text 部件，缺失字段表示旧后端>, "question_quotes": <本轮引用快照，无引用时省略；旧后端无此字段>, "round": <本轮最终轮次号，同 round_started；旧后端无此字段>, "model": <本轮生效聊天模型，同 round_model；旧后端无此字段>, "replay_end_supported": true（声明配对的回放结束标记；旧后端无此字段）, "replay_complete": <true=回放日志完整、SSE 将从任务起点重建全部事件；false=旧后端/权限恢复段/日志故障，缺失字段按 false 处理>}`。前端据此补建"当前轮提问"气泡（多部件气泡重建、缩略图可预览；引用卡片同源重建），按 `round` 与历史提问气泡精确去重并补挂编辑入口；无 `round` 时回退提问文本匹配（带引用时同时比较引用签名）；`model` 回填本轮 usage 行模型名。`replay_complete=true` 时前端撤掉检查点中的当前轮快照（含未渲染分页数据）由 SSE 重建，避免与完整回放重复；false 时保留历史快照（只剩附接后的少数工具也比空白强），日志不可用还会收到 `warning.code=STREAM_REPLAY_GAP` 提示帧（渲染为 notice-bar，任务结束后重载看完整历史）
@@ -87,21 +87,21 @@ H5 客户端将执行阶段与连接状态分别记录：`[DONE]` 表示流正�
 
 | 阶段 | payload 关键字段 |
 |---|---|
-| `start` | `{agent_id, parent_agent_id:"main", parent_tool_call_id, agent_index, task, todo?, tools[], rounds_limit, timeout_seconds, queued?}`；`queued` 表示信号量排队状态 |
+| `start` | `{agent_id, parent_agent_id:"main", parent_tool_call_id, agent_index, task, todo?, tools[], rounds_limit, timeout_seconds, queued?, model?, resumed?, invocation?, resumed_status?}`；`queued` 表示信号量排队状态，`resumed=true` 表示接续历史状态 |
 | `delta` | `{agent_id, ..., reasoning_delta / content_delta}`（仅 SSE 实时推流，**不落盘**） |
 | `model_call` | `{agent_id, seq, reasoning_content, content, tool_calls[]}`（子任务本轮完整轨迹落盘） |
 | `tool_start` | `{agent_id, seq, tool_call_id, function_name, arguments}` |
 | `tool_result` | `{agent_id, seq, tool_call_id, tool_name, arguments, result, file_diff?, oversized?, oversized_estimated_tokens?, result_preview?}`；`result_preview` 用于超大结果的历史预览 |
 | `todo` | `{agent_id, todos[]}`（子任务私有计划，只存事件块内） |
 | `notice` | `{agent_id, message, retry_kind?: final_reply\|stream_error\|todo_remind\|text_tool_call, seq?}`（重试或运行时提示；排队/压缩提示可能不含 `retry_kind`） |
-| `done` | `{agent_id, status, final_reply, rounds, usage_total, error, ended_at}`；status ∈ `done|error|stopped|interrupted|timeout|max_rounds` |
+| `done` | `{agent_id, status, final_reply, rounds, rounds_total?, invocation?, usage_total, error, ended_at}`；status ∈ `done|error|stopped|interrupted|timeout|max_rounds` |
 
-- 身份模型：`agent_id`（`agent_<8hex>`，子智能体实例 ID，轮内唯一）与 `parent_tool_call_id`（父级 tool_call id，用于归属父轮与关联父级工具气泡）分离；同一父级 tool_call 一次重派不会复用旧 `agent_id`。
+- 身份模型：`agent_id`（`agent_<8hex>`，子智能体实例 ID，新派发轮内唯一；跨次调用可由父模型显式传入 `sub_agent(agent_id, task)` 接续同一智能体状态，运行态独立保存在会话侧车 `sidecars/sub_agents/<agent_id>.json`，同批并发禁止重复接续同一 `agent_id`）与 `parent_tool_call_id`（父级 tool_call id，用于归属父轮、关联父级工具气泡与前端分卡聚合）分离。
 - 并发与限额：父循环用 `asyncio.gather` 并发执行全部子任务，`SUB_AGENT_MAX_CONCURRENT`（默认 3）信号量限流；`SUB_AGENT_MAX_ROUNDS`（默认 40）与 `SUB_AGENT_TIMEOUT_SECONDS`（默认 900）均可在全局聊天设置调整，0=不限制；达到已启用限制时报告进展。`SUB_AGENT_REPLY_MAX_CHARS`（30000）保护父侧最终回复长度，完整轨迹在 JSONL 中保存。
 - 层级取消：父级停止（`/stop_chat`、新消息打断、worker 退出、上游错误）会取消全部子任务并补写 `done(stopped)`；子任务自身的超时/轮次上限/流错误只终止自己，不影响父任务与兄弟任务。子任务事件仅在事件循环的同步 `_write_guard()` 块内写历史（跨进程文件锁不可重入，禁止工作线程直写）。
 - 可见性：父级上下文只包含 `assistant(tool_calls=sub_agent)` 与 `role=tool(最终回复)`；子任务思考/正文/工具轨迹/todo 永不进入父模型上下文（历史重建与压缩文本渲染显式排除无 `role` 的 sub_agent 条目），子任务 `usage_total` 仅记录并展示在子任务块/引用信息中，不并入父轮 `usage_total`。
 - 模型：子智能体使用独立角色 `sub_agent_model`（见"模型选择"，未配置时继承聊天模型）；子任务请求副本同样经过思考回传整形与参数填充。
-- 前端渲染：按 `agent_id` 聚合为独立子任务块（标题条 #序号·任务摘要·状态徽标 + 可折叠的思考/正文/工具轨迹/计划区），done 后折叠为摘要态；历史回放按 JSONL 中事件块原样重建；旧前端遇未知事件走默认分支忽略、降级为普通 `tool_return` 文本。
+- 前端渲染：以 `parent_tool_call_id` 为主聚合键（缺失时回退 `agent_id` 兼容老数据）渲染为独立子任务块，同一 `agent_id` 接续 N 次会各自独立成卡，接续卡标题显示「子任务（接续 · 第N次）」；块内包含可折叠的思考/正文/工具轨迹/计划区，done 后折叠为摘要态；历史回放按 JSONL 中事件块原样重建；旧前端遇未知事件走默认分支忽略、降级为普通 `tool_return` 文本。
 
 ### POST /stop_chat
 停止指定会话的聊天任务（**按会话隔离**，仅停止该 `session_id` 的后台生成任务，不影响其他会话仍在进行的任务）。停止即暂停：轮次以 `stopped` 落盘，空闲后可经 `/resume_chat` 继续。
@@ -184,7 +184,7 @@ H5 客户端将执行阶段与连接状态分别记录：`[DONE]` 表示流正�
   - `dry_run`(默认 false)：预演——只返回明细不写盘不删文件；
   - `keep_media_refs`：清理时排除的媒体 stored_name（编辑重发时被编辑消息的复用附件）；
   - `event_index`(可选，仅 `single`)：只删除该轮 `events` 中此下标的**一条中途注入引导消息**，本轮其余内容与轮次编号保持不变（返回 `scope: "message"`、`removed_messages: 1`、`removed_rounds: 0`）。目标必须是真实用户消息且非本轮首条提问（首条承载轮次身份，删它请走整轮删除）；附件清理只做媒体引用差集，不按时间窗猜测文档归属。前端引导气泡（同轮非首条 user 消息）的「删除」按钮自动走此路径。
-- **返回**：dry_run 时 `{state: "planned", planned_rounds: [{round, question, status}], planned_files: {media_files, doc_files}}`；正式执行 `{state: "succeed", removed_rounds, planned_*, files_cleanup: {removed, failed}, meta_after, usage_after}`。
+- **返回**：dry_run 时 `{state: "planned", planned_rounds: [{round, question, status}], planned_files: {media_files, doc_files}}`；正式执行 `{state: "succeed", removed_rounds, planned_*, files_cleanup: {removed, failed}, sub_agent_rollback: {restored, deleted, dropped_snapshots}, meta_after, usage_after}`（非 `event_index` 单消息删除时，同步联动回滚或清理受影响的 `sidecars/sub_agents/` 接续状态）。
 - **一致性保障**：写盘前在 `history_files/sidecars/<历史文件>.bak` 生成覆盖式侧车备份；`context_summary` 不丢弃——`adjust_context_summary_for_deleted_rounds` 按删除位置平移游标/块范围/问题编号三处锚点，摘要继续生效（见 compact.md §6）；meta（usage/user_questions/标题）按剩余条目重算。
 
 **编辑重发两种模式的前端语义**：

@@ -755,7 +755,8 @@
         function markReturned(subInfo) {
             if (wrap.querySelector(".agent-returned"))
                 return;
-            const bar = el("div", "agent-returned", "✔ 最终回复已返回父智能体");
+            const nth = subInfo && Number(subInfo.invocation) > 1 ? Number(subInfo.invocation) : 0;
+            const bar = el("div", "agent-returned", "✔ 最终回复已返回父智能体" + (nth ? "（接续第 " + nth + " 次执行）" : ""));
             wrap.appendChild(bar);
             const info = subInfo && subInfo.usage_total && Number(subInfo.usage_total.total_tokens) > 0
                 ? " · " + FormatUtils.usageText(subInfo.usage_total)
@@ -823,6 +824,13 @@
                     taskText = String(evt.task || "");
                     taskSummary = subAgentTaskSummary(taskText);
                     summary.textContent = taskSummary;
+                    // 接续派发：标题注明“接续 · 第 N 次”，身份仍是 agent_id（hover/停止按钮不变）
+                    if (evt.resumed) {
+                        const nth = Number(evt.invocation) > 1 ? Number(evt.invocation) : 2;
+                        title.textContent = "子任务（接续 · 第" + nth + "次）";
+                        title.title = "接续自 " + (agentId || evt.agent_id || "") +
+                            (evt.resumed_status ? "（上次状态：" + evt.resumed_status + "）" : "");
+                    }
                     if (Array.isArray(evt.todo) && evt.todo.length)
                         todoItems = evt.todo;
                     if (evt.rounds_limit != null)

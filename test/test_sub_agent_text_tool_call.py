@@ -5,7 +5,11 @@ from unittest.mock import patch
 import pytest
 
 from factory.agent_runtime import sub_agent
-from test_sub_agent import _make_retry_context, _retry_limits_patch
+from test_sub_agent import _make_retry_context, _retry_limits_patch, _cleanup_files
+
+
+def teardown_module():
+    _cleanup_files()
 
 
 @pytest.mark.parametrize("stuck", [False, True])

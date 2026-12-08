@@ -24,6 +24,7 @@ TEST_SESSION = "sub_agent_ut_session"
 
 def _cleanup_files():
     from pathlib import Path
+    import shutil
     root = Path(__file__).resolve().parents[1] / "history_files"
     for suffix in ("", ".pending"):
         try:
@@ -35,6 +36,12 @@ def _cleanup_files():
             (root / "sidecars" / f"{TEST_SESSION}_chat.jsonl{suffix}").unlink()
         except OSError:
             pass
+    # 子智能体接续状态侧车（Runner 收尾落盘，离线口径按会话哈希分目录）
+    try:
+        from memory.sub_agent_store import state_dir
+        shutil.rmtree(state_dir(TEST_SESSION), ignore_errors=True)
+    except Exception:
+        pass
 
 
 def _make_sub_agent_event(phase: str = "start", **fields) -> dict:

@@ -10,7 +10,7 @@
     return new Promise(function (resolve, reject) {
       let worker;
       try {
-        worker = new global.Worker("js/history_parse_worker.js?v=6afc02deebd3");
+        worker = new global.Worker("js/history_parse_worker.js?v=1a8f6fe01dbd");
       } catch (_) {
         resolve(global.HistoryParser.parseHistory(text, options));
         return;

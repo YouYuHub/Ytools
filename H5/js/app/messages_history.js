@@ -298,7 +298,8 @@
             // 子任务块：任务/计划在头，轨迹按轮次，尾部最终回复引用条
             const agentUi = App.buildSubAgentBlock();
             agentUi.applyEvent({ phase: "start", agent_id: rec.agent_id, round: rec.round, task: rec.task, todo: rec.todo, rounds_limit: rec.rounds_limit,
-                timeout_seconds: rec.timeout_seconds, model: rec.model });
+                timeout_seconds: rec.timeout_seconds, model: rec.model, resumed: rec.resumed, invocation: rec.invocation,
+                resumed_status: rec.resumed_status });
             if (rec.args)
                 agentUi.setDispatchInput(rec.args);
             agentUi.hydrate(rec);

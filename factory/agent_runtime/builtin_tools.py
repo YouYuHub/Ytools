@@ -53,6 +53,7 @@ from .builtin_tool_catalog import (
     READ_MEDIA_NAME,
     READ_DOCUMENT_NAME,
     SUB_AGENT_TOOL_NAME,
+    SUB_AGENT_LIST_TOOL_NAME,
     RUN_COMMAND_NAME,
     POLL_COMMAND_NAME,
     STOP_COMMAND_NAME,
@@ -64,6 +65,7 @@ from .builtin_tool_catalog import (
     TODO_TOOL_DEFINITION,
     ASK_USER_TOOL_DEFINITION,
     SUB_AGENT_TOOL_DEFINITION,
+    SUB_AGENT_LIST_TOOL_DEFINITION,
     WRITE_FILE_TOOL_DEFINITION,
     EDIT_FILE_TOOL_DEFINITION,
     APPLY_PATCH_TOOL_DEFINITION,
@@ -151,6 +153,11 @@ def inject_builtin_tools(
     if include_sub_agent and SUB_AGENT_TOOL_NAME not in servers:
         tools.append(SUB_AGENT_TOOL_DEFINITION)
         servers[SUB_AGENT_TOOL_NAME] = BUILTIN_TOOL_SERVER_KEY
+        # 接续发现通道与 sub_agent 捆绑启用（同 list_files/search_files 口径）：
+        # 脚注 id 被压缩丢失后，模型靠它找回 agent_id；不单独出现在勾选列表。
+        if SUB_AGENT_LIST_TOOL_NAME not in servers:
+            tools.append(SUB_AGENT_LIST_TOOL_DEFINITION)
+            servers[SUB_AGENT_LIST_TOOL_NAME] = BUILTIN_TOOL_SERVER_KEY
     return tools, servers
 
 
@@ -158,7 +165,7 @@ def is_builtin_tool(tool_name: str) -> bool:
     return tool_name in (
         TODO_TOOL_NAME, ASK_USER_TOOL_NAME,
         WRITE_FILE_NAME, EDIT_FILE_NAME, APPLY_PATCH_NAME, READ_FILE_NAME, SEARCH_FILES_NAME, LIST_FILES_NAME,
-        READ_MEDIA_NAME, READ_DOCUMENT_NAME, SUB_AGENT_TOOL_NAME,
+        READ_MEDIA_NAME, READ_DOCUMENT_NAME, SUB_AGENT_TOOL_NAME, SUB_AGENT_LIST_TOOL_NAME,
         RUN_COMMAND_NAME, POLL_COMMAND_NAME, STOP_COMMAND_NAME, WRITE_STDIN_NAME, LIST_JOBS_NAME,
     )
 
@@ -231,6 +238,32 @@ _SUB_AGENT_TASK_MAX_CHARS = _tool_inputs.SUB_AGENT_TASK_MAX_CHARS
 
 def normalize_sub_agent_task(raw: Any) -> tuple[str | None, str | None]:
     return _tool_inputs.normalize_sub_agent_task(raw, max_chars=_SUB_AGENT_TASK_MAX_CHARS)
+
+
+def execute_sub_agent_list(session_id: str) -> dict[str, Any]:
+    """列出当前会话可接续的子智能体（sub_agent_list 执行器，仅父循环调用）。
+
+    实时读盘，不受上下文压缩影响——是脚注 id 丢失后的兜底发现通道。
+    只读 sidecar 摘要字段，不加载完整消息；损坏文件跳过并计数。
+    """
+    from memory.sub_agent_store import list_states
+    try:
+        result = list_states(session_id)
+    except Exception as exc:
+        return {"success": False, "error": f"列出子智能体失败：{exc}"}
+    agents = result.get("agents") or []
+    if not agents:
+        return {"agents": [], "count": 0,
+                "hint": "当前会话没有可接续的子智能体；不传 agent_id 派发新任务会自动创建，完成后的 ID 会出现在结果尾部脚注中。"}
+    notes = []
+    if result.get("truncated"):
+        notes.append(f"仅显示最近 {len(agents)} 个，共 {result.get('total')} 个")
+    if result.get("skipped"):
+        notes.append(f"{result['skipped']} 个状态文件损坏已跳过")
+    hint = "用 sub_agent(agent_id=\"...\", task=\"增量目标\") 接续对应子智能体继续工作。"
+    if notes:
+        hint += "（" + "；".join(notes) + "）"
+    return {"agents": agents, "count": result.get("total", len(agents)), "hint": hint}
 
 
 
