@@ -10511,6 +10511,33 @@ body.chat-settings-open {
   text-overflow: ellipsis;
 }
 
+.fh-scope-tabs {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.fh-scope-tab {
+  font-size: 11.5px;
+  line-height: 1;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.fh-scope-tab:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+.fh-scope-tab.is-active {
+  color: var(--accent-contrast);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
 .fh-file-list {
   max-height: min(50vh, 100vh - 240px);
   overflow-y: auto;
@@ -11074,6 +11101,17 @@ body.eh-page {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.eh-global-badge {
+  flex: none;
+  font-size: 11px;
+  line-height: 1;
+  padding: 3px 8px;
+  border-radius: 999px;
+  color: var(--accent-contrast);
+  background: var(--accent);
+  white-space: nowrap;
 }
 
 .eh-bar {

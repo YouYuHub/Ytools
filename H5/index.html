@@ -11,7 +11,7 @@
     <!-- 先设置 data-theme，避免首屏闪烁 -->
     <script src="js/theme.js?v=56818aca26c4"></script>
     <script defer src="js/select_menu.js?v=6a5daba7f4f7"></script>
-    <link rel="stylesheet" href="css/main.css?v=775a59e99866">
+    <link rel="stylesheet" href="css/main.css?v=60de4d9e293b">
     <!-- KaTeX 数学公式渲染：CSS 需在 main.css 之后加载（字体相对路径 fonts/…） -->
     <link rel="stylesheet" href="js/vendor/katex/katex.min.css?v=50d9c78e03da">
 </head>
@@ -203,6 +203,12 @@
                 <div class="menu topbar-menu fh-panel hidden" id="fileChangesPanel">
                     <div class="fh-panel-head">
                         <strong>文件变更</strong>
+                        <span class="fh-scope-tabs" role="tablist" aria-label="文件变更范围">
+                            <button type="button" class="fh-scope-tab is-active" data-fh-scope="session"
+                                role="tab" title="仅当前会话的版本记录">本会话</button>
+                            <button type="button" class="fh-scope-tab" data-fh-scope="global"
+                                role="tab" title="跨会话全局文件库（删除会话不影响）">全部文件</button>
+                        </span>
                         <span class="fh-panel-stats" id="fileChangesStats">加载中...</span>
                     </div>
                     <div class="fh-file-list" id="fileChangesList"></div>
@@ -1122,7 +1128,7 @@
 
     <div class="toast-wrap" id="toastWrap"></div>
 
-    <script defer src="js/api.js?v=bc8427609352"></script>
+    <script defer src="js/api.js?v=5ed46fbfecab"></script>
     <script defer src="js/file_history_sync.js?v=a17f0a7c3cd4"></script>
     <script defer src="js/vendor/prism/prism-core.min.js?v=e2624d4f66cc"></script>
     <script defer src="js/vendor/prism/prism-clike.min.js?v=c76ba4e24093"></script>
@@ -1157,7 +1163,7 @@
     <script defer src="js/vendor/dompurify/purify.min.js?v=cd37898f9782"></script>
     <!-- 数据图表渲染器：须在 markdown.js 之前加载（全局 window.ChartRender） -->
     <script defer src="js/chart.js?v=e8bde5435006"></script>
-    <script defer src="js/markdown.js?v=7858a3695d91"></script>
+    <script defer src="js/markdown.js?v=f83829263acd"></script>
     <script defer src="js/zoom_utils.js?v=b9311622f368"></script>
     <script defer src="js/widget_reuse.js?v=7c29d826fb50"></script>
     <script defer src="js/table_canvas.js?v=db17ac772554"></script>
@@ -1179,7 +1185,7 @@
     <script defer src="js/app/core.js?v=8e2e27a60b12"></script>
     <!-- 引用交互（选区操作浮层/草稿入口/气泡卡片）：解构 App.$ 需在 core 之后加载 -->
     <script defer src="js/app/quotes.js?v=3e378d638300"></script>
-    <script defer src="js/app/sessions.js?v=adf49a1bda4f"></script>
+    <script defer src="js/app/sessions.js?v=3fbd1402200b"></script>
     <script defer src="js/app/account_panel.js?v=352493c098c5"></script>
     <script defer src="js/app/session_archives.js?v=cc01e499fc8b"></script>
     <script defer src="js/app/history_search.js?v=17e2717689eb"></script>
@@ -1200,7 +1206,7 @@
     <script defer src="js/app/messages_edit.js?v=22a793b6fe8c"></script>
     <script defer src="js/app/messages_tools.js?v=a04a3617d566"></script>
     <script defer src="js/app/messages_widgets.js?v=0621b88ac3ba"></script>
-    <script defer src="js/app/messages_canvas.js?v=7563ab59bdbb"></script>
+    <script defer src="js/app/messages_canvas.js?v=51c063a8d110"></script>
     <script defer src="js/app/messages_tables.js?v=f6aaf00ad4f5"></script>
     <script defer src="js/app/messages_nav.js?v=da856dcf5f78"></script>
     <script defer src="js/app/history_scroll.js?v=d48c2fc272de"></script>
@@ -1224,7 +1230,7 @@
     <script defer src="js/app/task_status.js?v=2051756f3359"></script>
     <script defer src="js/app/stream_pipeline.js?v=4dab925ac1aa"></script>
     <script defer src="js/app/chat.js?v=a47ce8987f22"></script>
-    <script defer src="js/app/filehistory.js?v=d245c6dad187"></script>
+    <script defer src="js/app/filehistory.js?v=0fd0668cb830"></script>
     <script defer src="js/app/round_diff.js?v=48f35b934e36"></script>
     <script defer src="js/app/terminals.js?v=193e10002f6d"></script>
     <script defer src="js/app/task_costs.js?v=87403ca8dd40"></script>

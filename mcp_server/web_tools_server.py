@@ -2,12 +2,13 @@
 """
 MCP 网页工具服务（web_tools_server）。
 
-注册工具（5 个）：
+注册工具（6 个）：
     fetch_url       抓取网页/HTTP 接口（纯文本提取、标签/正则抽取、gzip/deflate 自动解压、截断）
     web_search      网页搜索（Bing 主 + DuckDuckGo 回退合并、重定向解包、返回标题/链接/摘要）
     web_open        打开静态页：标题 + 正文 + 分页偏移 + 编号链接（供 web_click 跟进）
     web_click       按 web_open 的链接编号打开目标页（无状态：每次重新读取来源页解析编号）
     web_find        在静态正文中查找字面文本，只返回匹配行、字符偏移与上下文
+    sleep_seconds   休眠指定秒数（任务内等待，不占用终端；跨轮定时提醒不在此工具范围）
 
 实现说明：
     - 本文件零项目依赖：可复制到任意目录独立运行（仅需第三方包 mcp /
@@ -36,13 +37,14 @@ from html import unescape
 from html.parser import HTMLParser
 from http.client import IncompleteRead
 from typing import Optional, Annotated, Literal, Union
-from pydantic import Field
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, parse_qs, urljoin
 from urllib.request import Request, urlopen
-import regex
+from datetime import datetime
 
 # 第三方库
+from pydantic import Field
+import regex
 try:
     # mcp 2.x：FastMCP 更名为 MCPServer（API 兼容，平替改名）
     from mcp.server.mcpserver import MCPServer as FastMCP
@@ -385,8 +387,9 @@ _MAIN_CONTENT_HINTS = (
     ("class", "markdown-body"), ("class", "article"), ("class", "content"),
 )
 
-# 疑似 JS 渲染应用的标记：静态正文为空且命中这些标记时，明确指引模型
-# 改用浏览器工具（browser_navigate + browser_snapshot），而不是反复重试静态抓取。
+# 疑似 JS 渲染应用的标记：静态正文为空且命中这些标记时，明确告知"静态抓取
+# 不执行 JavaScript"，指引用 mode=html/tag 核对或更换数据源，而不是反复重试。
+# 注意：不要推荐 browser_navigate/browser_snapshot——它们不在本服务的工具集里。
 _JS_APP_MARKERS = (
     "__NEXT_DATA__", "__NUXT__", "__APOLLO_STATE__", "react-root", "data-reactroot",
     "ng-app", "ng-version", "data-v-app", "/_next/static/", "/_nuxt/", "vite/client",
@@ -404,6 +407,84 @@ def _detect_js_app(html_text: str) -> str:
         if marker.lower() in lowered:
             return marker
     return ""
+
+
+# 登录墙路径特征：抓取被重定向到这类路径时，正文只是登录框，不可引用
+_LOGIN_PATH_HINTS = ("/signin", "/login", "/logon", "/auth", "/passport",
+                      "/challenge", "/verify", "/register")
+
+
+def _redirect_note(requested_url: str, final_url: str) -> str:
+    """非平凡重定向对照（host 或路径实质变化才回显，忽略 http→https/尾斜杠）。"""
+    try:
+        req, fin = urlsplit(str(requested_url)), urlsplit(str(final_url))
+    except ValueError:
+        return ""
+    req_host, fin_host = (req.hostname or "").lower(), (fin.hostname or "").lower()
+    req_path = (req.path or "").rstrip("/") or "/"
+    fin_path = (fin.path or "").rstrip("/") or "/"
+    if req_host == fin_host and req_path == fin_path:
+        return ""
+    return f"已重定向：{requested_url} -> {final_url}"
+
+
+def _detect_login_wall(requested_url: str, final_url: str) -> str:
+    """检测是否被重定向到登录页：命中返回 warning 文案，否则返回空串。
+
+    实测：fetch zhihu.com 返回 200，但最终落到 /signin?next=%2F，只有登录框
+    文本；不点名"被重定向到登录页"，模型会把登录框当正文引用。
+    """
+    if not final_url or not requested_url:
+        return ""
+    try:
+        fin_path = (urlsplit(str(final_url)).path or "").lower()
+        req_path = (urlsplit(str(requested_url)).path or "").lower()
+    except ValueError:
+        return ""
+    if fin_path == req_path:
+        return ""
+    if (fin_path.startswith(_LOGIN_PATH_HINTS) or "login" in fin_path
+            or "signin" in fin_path or "passport" in fin_path):
+        return (f"warning=login_wall：请求被重定向到登录页（{requested_url} -> {final_url}），"
+                "正文为登录墙不可引用；next_action=更换无需登录的数据源")
+    return ""
+
+
+# 反爬/验证页特征：命中则归为 blocked，而不是当成"JS 应用"推荐浏览器工具
+_BLOCKED_PAGE_MARKERS = ("just a moment", "cf-challenge", "challenge-platform",
+                          "cf_clearance", "verify you are human", "请输入验证码",
+                          "拖动滑块", "slide to verify")
+
+
+def _detect_blocked(html_text: str, status: int) -> str:
+    """Return the matched block marker (or http-403/429), else ''."""
+    if status in (403, 429):
+        return f"http-{status}"
+    if not html_text:
+        return ""
+    lowered = html_text[:200000].lower()
+    for marker in _BLOCKED_PAGE_MARKERS:
+        if marker.lower() in lowered:
+            return marker
+    return ""
+
+
+def _empty_content_hint(html_text: str, status: int) -> str:
+    """空正文时的归因指引：blocked / JS 应用 / 通用（只推荐本工具集内链路）。
+
+    实测教训：Cloudflare 拦截页曾被当成普通空正文，并推荐了本会话不存在的
+    browser_navigate/browser_snapshot——错误提示只能推荐当前真实可用的能力。
+    """
+    blocked = _detect_blocked(html_text, status)
+    if blocked:
+        return (f"[blocked] 站点返回反爬/验证页（特征 {blocked}）；next_action=降低频率稍后重试、"
+                "更换来源，或用 mode=html 核对验证页类型")
+    marker = _detect_js_app(html_text)
+    if marker:
+        return (f"没有提取到静态正文；检测到 JS 应用特征 {marker}，页面可能依赖 JavaScript 渲染。"
+                "静态抓取不执行 JavaScript，可用 mode=html/tag 核对页面结构，或更换含正文的数据源")
+    return ("没有提取到静态正文；页面可能依赖 JavaScript、需要登录或被站点拦截。"
+            "静态抓取不执行 JavaScript，可用 mode=html/tag 核对，或更换正文/下载链接")
 
 
 def _extract_main_text(html_text: str) -> tuple:
@@ -565,26 +646,57 @@ def _dns_resolves(hostname: str) -> bool:
 
 
 def _classify_url_error(exc: BaseException, url: str) -> str:
-    """把 urlopen 异常归类为 DNS / 连接 / TLS / 超时四类中文说明。"""
+    """把 urlopen 异常归类为中文说明，前缀 [dns/tls/timeout/connection/network] 码。
+
+    六分类口径：异常走 dns/tls/timeout/connection/network 五码（connection 细分为
+    拒绝/重置）；响应走 http_status/blocked/js_required（见抓取 notes 与
+    _detect_blocked）。每类附 next_action，调用方不用猜下一步。
+    """
     import socket as _socket
     import ssl as _ssl
     host = urlsplit(url).hostname or url
     root = getattr(exc, "reason", exc)
     if isinstance(root, _ssl.SSLCertVerificationError):
-        return f"TLS 证书验证失败：{host}（{root}）；请检查系统时间/证书或更换来源"
+        return (f"[tls] TLS 证书验证失败：{host}（{root}）；"
+                "next_action=检查系统时间/证书，或更换来源")
     if isinstance(root, _ssl.SSLError):
+        if _is_reserved_fake_host(host):
+            return f"[dns] DNS 解析失败：{host} 为保留测试域名（.invalid/.example/.test/.localhost 不存在）；请检查域名拼写"
         if not _dns_resolves(host):
-            return f"DNS 解析失败：{host}；请检查域名拼写与网络（TLS 报错为表象）"
-        return f"TLS 握手失败：{host}（{root}）"
-    if isinstance(root, _socket.gaierror):
-        return f"DNS 解析失败：{host}（{root}）；请检查域名拼写与网络"
+            return f"[dns] DNS 解析失败：{host}；请检查域名拼写与网络（TLS 报错为表象）"
+        return (f"[tls] TLS 握手失败：{host}（{root}）；next_action=若域名生僻或疑似拼写错误"
+                "仍请先核验 DNS（部分网络会劫持解析并在 TLS 阶段失败），否则检查 TLS/代理配置")
+    if isinstance(root, _socket.gaierror) or _looks_like_dns_error(str(root)):
+        return f"[dns] DNS 解析失败：{host}（{root}）；请检查域名拼写与网络"
     if isinstance(root, (_socket.timeout, TimeoutError)):
-        return f"连接超时：{host}；可调大 timeout_seconds 重试"
+        return f"[timeout] 连接超时：{host}；next_action=调大 timeout_seconds 重试"
     if isinstance(root, ConnectionRefusedError):
-        return f"连接被拒绝：{host}；目标端口可能未监听"
+        return f"[connection] 连接被拒绝：{host}；目标端口可能未监听"
     if isinstance(root, ConnectionResetError):
-        return f"连接被重置：{host}；可能被中间设备拦截，可稍后重试"
-    return f"请求失败：{url}（{root}）"
+        return (f"[connection] 连接被重置：{host}；可能被中间设备拦截，"
+                "next_action=稍后重试或更换网络环境")
+    return f"[network] 请求失败：{url}（{root}）"
+
+
+# DNS 错误的字符串兜底：某些平台/封装把 gaierror 包成普通 OSError，
+# 类型分支够不着，只能看文案
+_DNS_ERROR_HINTS = ("getaddrinfo failed", "name or service not known",
+                    "nodename nor servname provided", "no address associated",
+                    "errno -2", "errno -3", "errno 11001")
+
+
+def _looks_like_dns_error(text: str) -> bool:
+    lowered = (text or "").lower()
+    return any(hint in lowered for hint in _DNS_ERROR_HINTS)
+
+
+# RFC 保留测试域名：保证不存在，解析/建连失败必然是 DNS 问题
+_RESERVED_FAKE_TLDS = (".invalid", ".example", ".test", ".localhost")
+
+
+def _is_reserved_fake_host(hostname: str) -> bool:
+    host = (hostname or "").lower().rstrip(".")
+    return host == "localhost" or host.endswith(_RESERVED_FAKE_TLDS)
 
 
 def _http_request(url: str, method: str = "GET", body: str = "", headers: Optional[dict] = None,
@@ -716,6 +828,20 @@ def _fetch_url_impl(url, mode, pattern, tag, max_chars, timeout_seconds,
                                   encoding, method, body, headers, offset)
 
 
+def _tag_selector_counts(html_text: str, spec: str) -> str:
+    """tag 模式回显：每个选择器的命中块数（h1:2, p:5）；单选择器返回空串。"""
+    selectors = [part.strip() for part in str(spec or "").split(",") if part.strip()]
+    if len(selectors) < 2:
+        return ""
+    counts = []
+    for selector in selectors:
+        try:
+            counts.append(f"{selector}:{len(_extract_tag_blocks(html_text, selector))}")
+        except ValueError:
+            counts.append(f"{selector}:?")
+    return "（" + ", ".join(counts) + "）"
+
+
 def _fetch_url_pdf_result(response, raw, max_chars, offset, method):
     """PDF 响应按逐页文本提取并参与常规字符分页；tag/regex/html 对 PDF 无意义。"""
     content, extraction, pdf_title = _extract_pdf_text(raw)
@@ -724,7 +850,7 @@ def _fetch_url_pdf_result(response, raw, max_chars, offset, method):
     start = min(int(offset), original_len)
     end = min(start + limit, original_len)
     final_url, status, content_type, _raw = response
-    header = (f"[fetch_url] HTTP {status} | {str(final_url)}\n"
+    header = (f"[fetch_url] mode=text | HTTP {status} | {str(final_url)}\n"
               f"[fetch_url] Content-Type: {content_type or '未知'} | 提取: {extraction}"
               f" | 原始 {len(raw)} 字节 | 提取后 {original_len} 字符 | 本次字符 [{start}, {end})")
     if pdf_title:
@@ -771,6 +897,8 @@ def _fetch_url_checked(url, mode, pattern, tag, max_chars, timeout_seconds,
         if mode != "text":
             raise ValueError("PDF 仅支持 mode=text 逐页文本提取")
         return _fetch_url_pdf_result(response, raw, max_chars, offset, method)
+    if _is_binary_response(content_type):
+        return _fetch_url_binary_result(response, raw, method, mode)
     declared = _pick_web_charset(content_type, raw, "")
     html_text, charset = decode_text(raw, encoding, candidates=(declared, 'gb18030', 'big5'))
     title = ""
@@ -779,13 +907,16 @@ def _fetch_url_checked(url, mode, pattern, tag, max_chars, timeout_seconds,
         title = _strip_tags(title_match.group(1))
     extract_note = ""
     regex_truncated = False
+    regex_timed_out = False
     if mode == "text":
         content, extract_note = _extract_main_text(html_text)
     elif mode == "html":
         content = html_text
+        extract_note = f"原始 HTML（{len(raw)} 字节）"
     elif mode == "tag":
         blocks = _extract_tag_blocks(html_text, str(tag))
         content = "\n----\n".join(_html_to_text(block) for block in blocks)
+        extract_note = f'tag="{tag}" 命中 {len(blocks)} 块{_tag_selector_counts(html_text, str(tag))}'
     else:
         # regex 模式：单条匹配展示上限 = max_chars/4，钳制在 [200, 2000]（默认 8000 → 每条 2000 字符）
         per_match_cap = max(200, min(2000, (int(max_chars) if max_chars else _FETCH_URL_DEFAULT_CHARS) // 4))
@@ -802,14 +933,17 @@ def _fetch_url_checked(url, mode, pattern, tag, max_chars, timeout_seconds,
                     break
         except TimeoutError:
             regex_truncated = True
-            extract_note = "正则执行超时，结果不完整"
+            regex_timed_out = True
         content = "\n".join(matches)
+        extract_note = f'pattern="{(pattern or "")[:60]}" 命中 {len(matches)} 条'
+        if regex_timed_out:
+            extract_note += "（正则执行超时，结果不完整）"
     limit = min(max(int(max_chars) if max_chars else _FETCH_URL_DEFAULT_CHARS, 200), 100000)
     original_len = len(content)
     start = min(offset, original_len)
     end = min(start + limit, original_len)
     content = content[start:end]
-    header = (f"[fetch_url] HTTP {status} | {str(final_url)}\n"
+    header = (f"[fetch_url] mode={mode} | HTTP {status} | {str(final_url)}\n"
               f"[fetch_url] Content-Type: {content_type or '未知'} | 声明/推断编码: {declared} | 实际编码: {charset}"
               f" | 原始 {len(raw)} 字节 | 提取后 {original_len} 字符 | 本次字符 [{start}, {end})")
     if extract_note:
@@ -817,12 +951,24 @@ def _fetch_url_checked(url, mode, pattern, tag, max_chars, timeout_seconds,
     if title:
         header += f" | 标题: {title}"
     notes = []
+    login_warning = _detect_login_wall(url, str(final_url))
+    if login_warning:
+        notes.append(login_warning)
+    else:
+        redirect = _redirect_note(url, str(final_url))
+        if redirect:
+            notes.append(redirect)
     if getattr(response, "partial_note", ""):
         notes.append("部分响应：" + response.partial_note)
     if regex_truncated:
         notes.append(f"正则结果已截断：每条最多 {per_match_cap} 字符，最多 200 条；请收窄 pattern 或使用 tag/text")
     if status >= 400:
         notes.append("HTTP 错误响应，以下为站点返回的错误正文，不代表抓取成功")
+        if status in (403, 429):
+            notes.append(f"[blocked] HTTP {status} 疑似被站点拦截/限流；"
+                         "next_action=降低频率稍后重试、更换来源，或用 mode=html 核对是否为验证页")
+        elif status == 404:
+            notes.append("[http_status] HTTP 404 页面不存在；next_action=核对 URL 拼写或用 web_search 找新地址")
     for key, value in getattr(response, "headers", {}).items():
         if key.lower() in ("retry-after", "location"):
             notes.append(f"{key}: {value}")
@@ -831,11 +977,7 @@ def _fetch_url_checked(url, mode, pattern, tag, max_chars, timeout_seconds,
     if mode == "regex" and not original_len:
         notes.append("正则没有匹配内容；匹配对象为原始响应文本，可用 mode=html 核对")
     if mode == "text" and not original_len:
-        hint = "没有提取到静态正文；页面可能依赖 JavaScript、需要登录或被站点拦截。此工具不执行 JavaScript，请用 mode=html/tag 核对或改用正文/下载链接"
-        marker = _detect_js_app(html_text)
-        if marker:
-            hint += f"；检测到 JS 应用特征 {marker}，可改用 browser_navigate 打开 {final_url} 后用 browser_snapshot 读取"
-        notes.append(hint)
+        notes.append(_empty_content_hint(html_text, status))
     if offset >= original_len and offset:
         notes.append("offset 已达到或超过提取文本末尾；没有后续内容")
     if end < original_len:
@@ -943,6 +1085,38 @@ def _is_pdf_response(content_type: str, raw: bytes) -> bool:
     return "pdf" in (content_type or "").lower() or bytes(raw[:5]) == b"%PDF-"
 
 
+# 明确不支持文本提取的二进制类型：直接回显类型+字节数，不进 decode/正文提取
+# （否则图片/压缩包会被当 HTML 解码成乱码或空正文，空正文再误触发 JS 指引）
+_BINARY_CONTENT_PREFIXES = ("image/", "audio/", "video/", "font/")
+_BINARY_CONTENT_TYPES = ("application/octet-stream", "application/zip", "application/x-zip-compressed",
+                         "application/gzip", "application/x-gzip", "application/x-rar-compressed",
+                         "application/x-7z-compressed", "application/x-tar", "application/wasm")
+
+
+def _is_binary_response(content_type: str) -> bool:
+    """Content-Type 明确为二进制（非 PDF）时返回 True；未知类型走文本尝试路径。"""
+    ct = (content_type or "").lower().split(";")[0].strip()
+    if ct.startswith(_BINARY_CONTENT_PREFIXES) or ct in _BINARY_CONTENT_TYPES:
+        return True
+    return False
+
+
+def _fetch_url_binary_result(response, raw, method, mode):
+    """二进制响应：不做文本提取，回显类型与字节数并给下一步。"""
+    final_url, status, content_type, _raw = response
+    header = (f"[fetch_url] mode={mode} | HTTP {status} | {str(final_url)}\n"
+              f"[fetch_url] Content-Type: {content_type or '未知'} | 原始 {len(raw)} 字节 | 二进制内容不支持文本提取")
+    notes = []
+    if getattr(response, "partial_note", ""):
+        notes.append("部分响应：" + response.partial_note)
+    if status >= 400:
+        notes.append("HTTP 错误响应，不代表抓取成功")
+    notes.append("next_action=该类型无正文可读；请更换正文链接，或下载后用本地工具处理")
+    if notes:
+        header += "\n[fetch_url] " + "；".join(notes)
+    return header + "\n（提取结果为空）"
+
+
 def _read_static_page(url: str, timeout_seconds: float = 30.0):
     """Fetch one static page/PDF and return response metadata, text and links."""
     response = _http_request(url, timeout_seconds=timeout_seconds, allow_partial=True)
@@ -951,6 +1125,10 @@ def _read_static_page(url: str, timeout_seconds: float = 30.0):
         content, extraction, pdf_title = _extract_pdf_text(raw)
         links = _extract_pdf_links(raw)
         return response, "", pdf_title, content, "application/pdf", "pdf-text", extraction, links
+    if _is_binary_response(content_type):
+        note = (f"二进制内容（{content_type}，{len(raw)} 字节，不支持文本提取；"
+                "请更换正文链接或下载后处理）")
+        return response, "", "", "", content_type or "未知", "", note, []
     declared = _pick_web_charset(content_type, raw, "")
     html_text, charset = decode_text(raw, candidates=(declared, "gb18030", "big5"))
     title_match = re.search(r"<title[^>]*>(.*?)</title>", html_text, re.I | re.S)
@@ -960,9 +1138,11 @@ def _read_static_page(url: str, timeout_seconds: float = 30.0):
     return response, html_text, title, content, declared, charset, extraction, links
 
 
-def _web_open_impl(url, max_chars=8000, offset=0, max_links=20, timeout_seconds=30):
+def _web_open_impl(url, max_chars=8000, offset=0, max_links=20, timeout_seconds=30,
+                   mode="text", tag="", pattern=""):
     values = {"url": url, "max_chars": max_chars, "offset": offset,
-              "max_links": max_links, "timeout_seconds": timeout_seconds}
+              "max_links": max_links, "timeout_seconds": timeout_seconds,
+              "tag": tag or "", "pattern": pattern or ""}
     string_arg(values, "url", required=True, max_length=8192)
     limit = int_arg(values, "max_chars", 8000, maximum=100000)
     start = int_arg(values, "offset", 0)
@@ -970,34 +1150,82 @@ def _web_open_impl(url, max_chars=8000, offset=0, max_links=20, timeout_seconds=
     timeout = number_arg(values, "timeout_seconds", 30, minimum=1, maximum=120)
     if start < 0:
         raise ValueError("offset 必须为非负字符偏移")
+    # 与 fetch_url 参数对齐：web_open 也支持 html/tag/regex（默认 text，行为不变）；
+    # 链接编号区不受 mode 影响，始终可跟进。校验前置，失败不发请求。
+    mode = (mode or "text").lower()
+    if mode not in ("text", "html", "tag", "regex"):
+        raise ValueError("mode 仅支持 text/html/tag/regex")
+    string_arg(values, "tag", max_length=4096)
+    string_arg(values, "pattern", max_length=8192)
+    if mode == "tag" and not (tag or "").strip():
+        raise ValueError("mode=tag 时必须提供 tag 参数（示例：div、div#main、div.content）")
+    if mode == "regex" and not (pattern or "").strip():
+        raise ValueError("mode=regex 时必须提供 pattern 参数")
+    compiled = compile_pattern(pattern) if mode == "regex" else None
     with tool_deadline(timeout):
         response, html_text, title, content, declared, charset, extraction, page_links = _read_static_page(url, timeout)
+    if mode != "text" and html_text:
+        # 非 text 模式只换正文提取引擎：标题/链接/分页口径保持不变
+        if mode == "html":
+            content, extraction = html_text, f"原始 HTML（{len(html_text)} 字符）"
+        elif mode == "tag":
+            blocks = _extract_tag_blocks(html_text, str(tag))
+            content = "\n----\n".join(_html_to_text(block) for block in blocks)
+            extraction = f'tag="{tag}" 命中 {len(blocks)} 块{_tag_selector_counts(html_text, str(tag))}'
+        else:
+            matches, regex_truncated = [], False
+            try:
+                for found in compiled.finditer(html_text, timeout=remaining_seconds(2)):
+                    piece = ((" | ".join(g if g is not None else "" for g in found.groups()))
+                             if found.groups() else found.group(0))
+                    if len(piece) > 2000:
+                        regex_truncated = True
+                    matches.append(piece[:2000])
+                    if len(matches) >= 200:
+                        regex_truncated = True
+                        break
+            except TimeoutError:
+                regex_truncated = True
+            content = "\n".join(matches)
+            extraction = f'pattern="{(pattern or "")[:60]}" 命中 {len(matches)} 条'
+            if regex_truncated:
+                extraction += "（结果已截断）"
     limit = min(max(limit or _FETCH_URL_DEFAULT_CHARS, 200), 100000)
     start = min(start, len(content))
     end = min(start + limit, len(content))
     final_url, status, content_type, raw = response
-    heading = f"[web_open] HTTP {status} | {final_url}"
+    heading = f"[web_open] mode={mode} | HTTP {status} | {final_url}"
     if title:
         heading += f"\n[web_open] 标题: {title}"
     heading += (f"\n[web_open] Content-Type: {content_type or '未知'} | 编码: {charset}"
                 f" | 提取: {extraction} | 正文 {len(content)} 字符 | 本次 [{start}, {end})")
     notes = []
+    login_warning = _detect_login_wall(url, str(final_url))
+    if login_warning:
+        notes.append(login_warning)
+    else:
+        redirect = _redirect_note(url, str(final_url))
+        if redirect:
+            notes.append(redirect)
     if getattr(response, "partial_note", ""):
         notes.append("部分响应：" + response.partial_note)
     if status >= 400:
         notes.append("HTTP 错误响应；正文不代表抓取成功")
+        if status in (403, 429):
+            notes.append(f"[blocked] HTTP {status} 疑似被站点拦截/限流；"
+                         "next_action=降低频率稍后重试或更换来源")
+        elif status == 404:
+            notes.append("[http_status] HTTP 404 页面不存在；next_action=核对 URL 拼写或用 web_search 找新地址")
     if end < len(content):
         notes.append(f"正文已截断；使用相同 URL 和 offset={end} 继续读取")
     if notes:
         heading += "\n[web_open] 提示: " + "；".join(notes)
     body = content[start:end]
     if not body:
-        marker = _detect_js_app(html_text)
-        if marker:
-            body = (f"（没有提取到静态正文；检测到 JS 应用特征 {marker}，"
-                    f"请用 browser_navigate 打开 {final_url} 后用 browser_snapshot 读取渲染后内容）")
+        if extraction.startswith("二进制内容"):
+            body = f"（{extraction}）"
         else:
-            body = "（没有提取到静态正文；页面可能依赖 JavaScript 或登录）"
+            body = f"（{_empty_content_hint(html_text, status)}）"
     lines = [heading, body]
     links = page_links[:link_limit]
     if links:
@@ -1028,10 +1256,14 @@ def _web_find_impl(url, query, context_lines=2, max_matches=10, timeout_seconds=
         position += len(raw_line)
     folded = needle.casefold()
     matches = [index for index, line in enumerate(lines) if folded in line.casefold()]
+    login_warning = _detect_login_wall(url, str(response[0]))
     if not matches:
-        return (f"[web_find] 未找到字面文本 {needle!r} | HTTP {response[1]} | {response[0]}\n"
+        miss = (f"[web_find] 未找到字面文本 {needle!r} | HTTP {response[1]} | {response[0]}\n"
                 "这只表示提取到的静态文本中没有匹配；不代表动态渲染内容或完整网页中不存在。")
+        return miss + (f"\n{login_warning}" if login_warning else "")
     output = [f"[web_find] {len(matches)} 处匹配（显示最多 {match_limit}） | HTTP {response[1]} | {response[0]}"]
+    if login_warning:
+        output.append(login_warning)
     if title:
         output.append(f"标题: {title}")
     shown = matches[:match_limit]
@@ -1053,7 +1285,8 @@ def _web_find_impl(url, query, context_lines=2, max_matches=10, timeout_seconds=
     return result
 
 
-def _web_click_impl(url, link_id, max_chars=8000, offset=0, max_links=20, timeout_seconds=45):
+def _web_click_impl(url, link_id, max_chars=8000, offset=0, max_links=20, timeout_seconds=45,
+                    mode="text", tag="", pattern=""):
     values = {"url": url, "link_id": link_id, "max_chars": max_chars,
               "offset": offset, "max_links": max_links, "timeout_seconds": timeout_seconds}
     string_arg(values, "url", required=True, max_length=8192)
@@ -1071,7 +1304,8 @@ def _web_click_impl(url, link_id, max_chars=8000, offset=0, max_links=20, timeou
         target, label = links[index - 1]
         # 剩余预算可能不足 1 秒；钳制到 1 秒以通过参数校验，嵌套 deadline 仍取
         # 外层最小值，实际超时行为不变（到期由 check_tool_control 抛出）。
-        opened = _web_open_impl(target, limit, start, link_limit, max(1.0, remaining_seconds(timeout)))
+        opened = _web_open_impl(target, limit, start, link_limit, max(1.0, remaining_seconds(timeout)),
+                                mode, tag, pattern)
     return f"[web_click] 跟进第 {index} 个链接：{label}\n{opened}"
 
 
@@ -1251,6 +1485,83 @@ def _en_content_words(query: str) -> list:
     return ordered
 
 
+def _split_en_token(word: str) -> set:
+    """英文词拆 token：分隔符 + camelCase，用于 token 级匹配。
+
+    实测故障：查询 "asyncio TaskGroup" 的内容词是 ["asyncio", "taskgroup"]，
+    纯子串匹配要求 "taskgroup" 整串出现，页面写 "Task Group"/"task-group"/
+    "asyncio.TaskGroup" 时直接少一票，多词查询因此被整池判 0 分丢弃。
+    拆 token 后 taskgroup -> {task, group}，三种写法都能命中。
+
+    纯数字/版本号不拆（3.13 不拆成 3/13，避免版本约束被稀释成泛词；
+    版本精确判定仍由 _entity_in_text 负责）。
+    """
+    if not word or re.fullmatch(r"[\d.]+", word):
+        return set()
+    parts = set()
+    for chunk in re.split(r"[^A-Za-z0-9]+", word):
+        if not chunk:
+            continue
+        # camelCase 拆分：TaskGroup -> task/group；连续大写缩写整体保留
+        for piece in re.findall(r"[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+", chunk):
+            piece = piece.lower()
+            if len(piece) >= 2 and piece not in _EN_STOPWORDS:
+                parts.add(piece)
+    return parts
+
+
+def _en_word_hit(word: str, text: str, text_tokens: Optional[set] = None,
+                 word_tokens: Optional[set] = None) -> bool:
+    """单个英文内容词是否命中：字面子串优先，否则 token 全覆盖。
+
+    word 拆出的每个 token 都在文本 token 集合里才算命中（TaskGroup 要求
+    task 和 group 同时出现，不会把只含 group 的泛化页误判为命中）。
+    word_tokens 可预先按原始大小写拆好传入（小写后的 taskgroup 已无
+    camelCase 边界，调用方必须传原始写法拆出的集合）。
+    """
+    if word in text:
+        return True
+    need = word_tokens if word_tokens is not None else _split_en_token(word)
+    if not need:
+        return False
+    if text_tokens is None:
+        text_tokens = _split_en_token(text)
+    return need <= text_tokens
+
+
+def _en_query_token_sets(query: str) -> list:
+    """每个英文内容词的 token 集合（保留原始大小写做 camelCase 拆分）。
+
+    返回 [(小写词, token集合)]，与 _en_content_words 同顺序、同过滤口径。
+    """
+    cleaned = re.sub(r"\bsite:[^\s]+", " ", str(query or ""), flags=re.IGNORECASE)
+    result, seen = [], set()
+    for raw in re.findall(r"[A-Za-z0-9][A-Za-z0-9.+#-]*", cleaned):
+        word = raw.lower()
+        if len(word) < 2 or word in _EN_STOPWORDS or word in seen:
+            continue
+        seen.add(word)
+        result.append((word, _split_en_token(raw) or {word}))
+    return result
+
+
+# 官方文档类站点：标题命中内容词时做域名加权（见 _relevance_grade）
+_DOC_HOST_HINTS = ("docs.", "developer.", "reference.", "manual.", "handbook.")
+
+
+def _is_doc_host(item: tuple) -> bool:
+    """结果链接是否来自官方文档类站点（主机名前缀或文档路径）。"""
+    try:
+        parts = urlsplit(str(item[1]))
+        host = (parts.hostname or "").lower()
+        path = (parts.path or "").lower()
+    except ValueError:
+        return False
+    if host.startswith(_DOC_HOST_HINTS):
+        return True
+    return any(hint in path for hint in ("/docs/", "/documentation/", "/reference/", "/manual/"))
+
+
 def _match_text(item: tuple) -> str:
     """用于相关性判断的匹配文本：标题 + 摘要 + 干净 URL。
 
@@ -1326,7 +1637,10 @@ def _relevance_grade(item: tuple, query: str) -> int:
       2) 中文最长命中 >=4 字 → 强相关；=3 字 → 弱相关；=2 字（多半就是
          「小学」这类泛词）要求同时命中 2 个不同的 2 字窗口才算弱相关；
       3) 英文/数字内容词命中 >=2 个 → 强相关；只有 1 个内容词的查询命中即
-         强相关（单词查询本身就是精确匹配）；否则 1 个 → 弱相关。
+         强相关（单词查询本身就是精确匹配）；官方文档站标题命中内容词时
+         即使只中 1 词也算强相关（域名+标题双加权）；否则 1 个 → 弱相关。
+         英文命中是 token 级：TaskGroup 可命中 Task Group/task-group/
+         asyncio.TaskGroup（见 _split_en_token），不再要求整串字面出现。
 
     第 2 条里的「2 字窗口计数」是本次故障的关键修正：原实现只要整词或
     任意关键词出现就算命中，于是「小学（中国传统语文学）_百度百科」这种
@@ -1338,7 +1652,16 @@ def _relevance_grade(item: tuple, query: str) -> int:
     cjk_len = _cjk_overlap_len(query, text)
     gram_hits = _cjk_gram_hits(query, text)
     en_words = _en_content_words(query)
-    en_hits = sum(1 for word in en_words if word in text)
+    # token 级命中：先字面子串，字面不中再看 token 全覆盖（TaskGroup 命中 Task Group）；
+    # token 集合按查询原文大小写拆分（小写后的 taskgroup 已无 camelCase 边界）
+    word_tokens = dict(_en_query_token_sets(query))
+    text_tokens = _split_en_token(text)
+    en_hits = sum(1 for word in en_words
+                  if _en_word_hit(word, text, text_tokens, word_tokens.get(word)))
+    title_lower = str(item[0] or "").lower()
+    title_tokens = _split_en_token(title_lower)
+    title_hits = sum(1 for word in en_words
+                     if _en_word_hit(word, title_lower, title_tokens, word_tokens.get(word)))
     # 单一英文内容词且无中文词：命中即强相关（"asdfghjkl"、"taskgroup" 这类
     # 精确查询不该被降级成弱相关）
     single_term_exact = len(en_words) == 1 and en_hits == 1 and not _query_cjk_runs(query)
@@ -1350,6 +1673,10 @@ def _relevance_grade(item: tuple, query: str) -> int:
     if single_term_exact:
         return 2
     if en_hits >= 2:
+        return 2
+    if en_hits == 1 and title_hits >= 1 and len(en_words) >= 2 and _is_doc_host(item):
+        # 域名+标题双加权：官方文档站标题命中内容词（如 docs.python.org 的
+        # asyncio 索引页之于查询 "asyncio TaskGroup"），即使只中一词也算强相关
         return 2
     if cjk_len >= 3 or gram_hits >= 2 or en_hits >= 1:
         return 1
@@ -1527,19 +1854,25 @@ def _is_junk_title(title: str) -> bool:
     return False
 
 
-def _fetch_bing_results(query: str, limit: int) -> tuple:
-    """请求并解析 Bing 网页版搜索结果，返回 ([(标题, 链接, 摘要)], 是否走兜底)。
+def _pool_all_unrelated(collected: list, query: str) -> bool:
+    """池子非空但所有条目都被相关度判 0 分：Bing 可能返回了缓存错页。
 
-    多抓 3 倍候选后按相关性重排截断：网页版结果常混入首页/下载页等
-    泛化条目，直接取前 N 条会挤掉真正相关的文档链接。
+    实测：搜 "asyncio TaskGroup" 有时返回 10 条 DeepSeek 趋势内容（与查询
+    零重叠），有时只有 1 个 spam 块——都是 Bing 对机器请求的间歇性降级，
+    必须重试而不是交给"无明显词面重叠"丢弃（丢弃本身是对的，但归因应该是
+    "被限流"而非"无结果"，否则调用方不会重试）。
     """
-    search_url = "https://www.bing.com/search?" + urlencode(
-        {"q": query, "count": min(limit * 3, 30), "mkt": "zh-CN"})
-    _, status, content_type, raw = _http_request(search_url, timeout_seconds=15)
+    return bool(collected) and all(_relevance_grade(item, query) == 0 for item in collected)
+
+
+def _fetch_bing_page(params: dict, limit: int, timeout_seconds: float) -> tuple:
+    """抓一页 Bing 并结构化解析，返回 (collected, html_text, search_url)。"""
+    search_url = "https://www.bing.com/search?" + urlencode(params)
+    _, status, content_type, raw = _http_request(search_url, timeout_seconds=timeout_seconds)
     if status >= 400:
         raise ValueError(f"Bing HTTP {status}")
     charset = _pick_web_charset(content_type, raw, "")
-    html_text, charset = decode_text(raw, candidates=(charset,))
+    html_text, _charset = decode_text(raw, candidates=(charset,))
     collected = []
     for block in _split_bing_blocks(html_text):
         item = _bing_block_result(block)
@@ -1547,10 +1880,39 @@ def _fetch_bing_results(query: str, limit: int) -> tuple:
             collected.append(item)
         if len(collected) >= limit * 3:
             break
+    return collected, html_text, search_url
+
+
+def _fetch_bing_results(query: str, limit: int) -> tuple:
+    """请求并解析 Bing 网页版搜索结果，返回 ([(标题, 链接, 摘要)], 是否走兜底)。
+
+    多抓 3 倍候选后按相关性重排截断：网页版结果常混入首页/下载页等
+    泛化条目，直接取前 N 条会挤掉真正相关的文档链接。
+
+    降级页重试：Bing 会间歇性返回降级页（0 块 / 全无关块），此时换 mkt
+    参数重试一次（不同缓存键），仍降级则按 blocked 抛错（调用方稍后重试），
+    而不是返回 0 条让调用方误以为"确实无结果"。
+    """
+    params = {"q": query, "count": min(limit * 3, 30), "mkt": "zh-CN"}
+    collected, html_text, search_url = _fetch_bing_page(params, limit, 15)
+    if (not collected or _pool_all_unrelated(collected, query)) and _budget_ok(minimum=12.0):
+        # 疑似降级页：英文查询改用 en-US（实测 zh-CN 更易触发英文降级页），
+        # 中文查询去掉 mkt 换缓存键；睡 1 秒再试，对限流中的 Bing 客气一点
+        retry_params = {"q": query, "count": min(limit * 3, 30)}
+        if not _is_cjk_query(query):
+            retry_params["mkt"] = "en-US"
+        time.sleep(1.0)
+        retry_pool, retry_html, retry_url = _fetch_bing_page(retry_params, limit, 10)
+        if retry_pool and not _pool_all_unrelated(retry_pool, query):
+            collected, html_text, search_url = retry_pool, retry_html, retry_url
+        elif len(retry_pool) > len(collected):
+            collected, html_text, search_url = retry_pool, retry_html, retry_url
     if not collected:
         # 结构化块一个都切不出来：页面很可能已改版，用非结构化兜底代替直接判空。
         rescued = _generic_link_fallback(html_text, search_url, query, limit * 3)
         return rescued, bool(rescued)
+    if _pool_all_unrelated(collected, query):
+        raise ValueError("Bing 返回降级页（内容与查询无关，疑似反爬限流返回缓存页），请稍后重试或改用 engine=sogou")
     # 返回完整排序池（≤3×limit），由调用方决定展示条数，便于多引擎合并
     return _relevance_rank(_dedupe_results(collected, limit * 3), query, limit * 3), False
 
@@ -1697,7 +2059,20 @@ def _fetch_so360_results(query: str, limit: int, timeout_seconds: float = 10.0) 
                 raise ValueError(f"360 搜索 HTTP {status}")
             break
         if "qcaptcha" in (final_url or "").lower() or "/noresult" in (final_url or "").lower():
-            # 360 把「疑似机器访问」和「确实无结果」都重定向到这个页面
+            # 360 把「疑似机器访问」和「确实无结果」都重定向到这类页面，
+            # 必须读页面文本二次判定，不能只看 final_url（否则 blocked 与
+            # no_match 混为一码，调用方无法决定重试还是接受无结果）。
+            probe_charset = _pick_web_charset(content_type, raw, "")
+            probe_text, _probe = decode_text(raw, candidates=(probe_charset,))
+            probe_head, probe_lower = probe_text[:4000], probe_text[:4000].lower()
+            if ("验证码" in probe_head or "captcha" in probe_lower
+                    or "antispider" in probe_lower or "challenge" in probe_lower):
+                if page == 1:
+                    raise ValueError("360 搜索触发反爬验证（qcaptcha），请稍后重试或改用 engine=bing")
+                break
+            if ("没有找到" in probe_head or "未找到相关" in probe_head
+                    or "no result" in probe_lower or "抱歉" in probe_head):
+                return [], False  # 确实无结果：不是失败，调用方记 no_match
             if page == 1:
                 raise ValueError(
                     "360 搜索返回验证码/无结果页（疑似触发反爬限流，或该查询确实无结果）；"
@@ -1869,6 +2244,77 @@ def _resolve_sogou_link(url: str, timeout_seconds: float = 6.0) -> str:
 _SOGOU_LINK_CACHE: dict = {}
 
 
+# 搜索引擎失败分类关键词：0 结果时告诉调用方"无结果 / 被拦截 / 解析失败 /
+# 网络失败"到底是哪一种，而不是混在同一句模糊提示里
+_ENGINE_BLOCKED_HINTS = ("反爬", "验证码", "captcha", "antispider", "challenge",
+                          "just a moment", "qcaptcha", "限流", "verify you are human",
+                          "http 403", "http 429")
+_ENGINE_NETWORK_HINTS = ("http ", "超时", "timeout", "连接", "dns", "tls", "ssl",
+                          "network", "refused", "reset", "unreachable", "均失败")
+_ENGINE_PARSE_HINTS = ("改版", "解析", "结构", "链接提取")
+
+_SEARCH_STATUS_ADVICE = {
+    "blocked": "搜索站点反爬拦截",
+    "network_error": "网络或站点访问失败",
+    "parse_error": "搜索页解析失败（站点可能已改版）",
+    "no_match": "可能确实无结果",
+}
+
+
+def _classify_engine_failure(message: str) -> str:
+    """引擎异常文案 -> blocked / network_error / parse_error / no_match。"""
+    lowered = (message or "").lower()
+    if any(hint in lowered for hint in _ENGINE_BLOCKED_HINTS):
+        return "blocked"
+    if any(hint in lowered for hint in _ENGINE_NETWORK_HINTS):
+        return "network_error"
+    if any(hint in lowered for hint in _ENGINE_PARSE_HINTS):
+        return "parse_error"
+    return "no_match"
+
+
+def _merge_search_status(codes: list) -> str:
+    """多引擎状态合并：按 blocked > network_error > parse_error > no_match 取最重。"""
+    for code in ("blocked", "network_error", "parse_error", "no_match"):
+        if code in codes:
+            return code
+    return "no_match"
+
+
+def _format_engine_health(engine_status: dict) -> str:
+    """引擎健康摘要：Bing=ok(8条)；搜狗=blocked；DuckDuckGo=skipped。"""
+    parts = []
+    for name, (code, detail) in engine_status.items():
+        if code == "ok":
+            parts.append(f"{name}=ok({detail}条)")
+        elif detail and code not in ("skipped", "no_match"):
+            flat = " ".join(str(detail).split())[:60]
+            parts.append(f"{name}={code}({flat})")
+        else:
+            parts.append(f"{name}={code}")
+    return "；".join(parts)
+
+
+def _empty_search_result(query: str, engine_label: str, diagnostics: list, engine_status: dict) -> str:
+    """所有引擎都没拿到候选池时的优雅空结果（不抛错）。
+
+    实测问题：engine=sogou/ddg 显式指定时单引擎失败直接抛 MCP 异常、
+    整次调用失败；而 auto 模式能降级。显式指定反而更脆是没有道理的：
+    统一返回 0 条 + 引擎健康摘要 + 结构化 status，调用方按 status 决定
+    重试（blocked/network_error/parse_error）还是接受无结果（no_match）。
+    """
+    codes = [code for code, _detail in engine_status.values() if code != "skipped"]
+    status = _merge_search_status(codes) if codes else "network_error"
+    lines = [f"[web_search] 查询: {query} | 共 0 条结果（{engine_label}）"]
+    if engine_status:
+        lines.append(f"[web_search] 引擎: {_format_engine_health(engine_status)}")
+    if diagnostics:
+        lines.append("[web_search] 提示: " + "；".join(diagnostics))
+    lines.append(f"[web_search] 未获得可靠结果 status={status}；{_SEARCH_STATUS_ADVICE[status]}，"
+                 "请更换关键词/引擎并核验；也可用 fetch_url 直接打开搜索引擎页面自行提取")
+    return "\n".join(lines)
+
+
 def _web_search_impl(query, max_results, engine="auto") -> str:
     query = string_arg({"query": query}, "query", required=True, max_length=4096).strip()
     limit = int_arg({"max_results": max_results}, "max_results", 8, minimum=1, maximum=_WEB_SEARCH_MAX_RESULTS)
@@ -1889,16 +2335,22 @@ def _web_search_checked(query, limit, engine):
     candidate_limit = _WEB_SEARCH_MAX_RESULTS
     diagnostics = []
     pools = []  # [(引擎名, [(标题, 链接, 摘要)])]，按尝试顺序收集，最后统一合并重排
+    engine_status = {}  # 引擎名 -> (状态码, 明细)：ok/条数，失败记 blocked/network_error/parse_error/no_match/skipped
 
     def try_engine(name, fetcher):
         """跑一个引擎（fetcher(query, limit)）；单个引擎失败只记诊断，不让整体搜索失败。"""
         if not _budget_ok():
             diagnostics.append(f"{name}: 剩余时间预算不足，已跳过")
+            engine_status[name] = ("skipped", "预算不足")
             return []
         try:
             pool, fallback_used = fetcher(query, candidate_limit)
         except (ValueError, OSError) as exc:
             diagnostics.append(f"{name}: {exc}")
+            code = _classify_engine_failure(str(exc))
+            if code == "no_match" and isinstance(exc, OSError):
+                code = "network_error"  # OSError 本身就是网络层信号，文案无关键词也不该记 no_match
+            engine_status[name] = (code, str(exc))
             return []
         if fallback_used:
             diagnostics.append(
@@ -1906,21 +2358,23 @@ def _web_search_checked(query, limit, engine):
         pool = list(pool or [])
         if pool:
             pools.append((name, pool))
+            engine_status[name] = ("ok", str(len(pool)))
         else:
             # 引擎返回空池必须留痕：静默跳过会让模型以为「只用了 Bing 且结果不够」，
             # 却无从知道另一个来源是被限流、改版还是确实无结果（实测 360 对英文
             # 查询会因限流返回空页，不提示就等于丢了一次重试机会）。
             diagnostics.append(f"{name}: 未返回可用结果（可能确实无匹配、被限流或页面结构变化）")
+            engine_status[name] = ("no_match", "")
         return pool
 
     if engine_key == "bing":
         # 显式指定引擎必须照做：调用方要 Bing 就不能偷偷换成搜狗。
         # 之前这里复用了 auto 的「中文优先搜狗」路由，engine=bing 实际走的是搜狗，
         # 失败时还报「Bing 未解析到结果」，报错与行为自相矛盾（实测踩过）。
-        if not try_engine("Bing", _fetch_bing_results):
-            raise ValueError(
-                "Bing 未解析到结果（站点改版或访问受限）。可改用 engine=sogou 重试，"
-                "或直接用 fetch_url 打开 https://www.bing.com/search?q=关键词 自行提取。")
+        # 失败不再抛错：返回 0 条 + 引擎健康摘要 + 结构化 status（见 _empty_search_result）。
+        try_engine("Bing", _fetch_bing_results)
+        if not pools:
+            return _empty_search_result(query, "Bing", diagnostics, engine_status)
     elif engine_key == "auto":
         # 中文查询先用搜狗：实测 Bing 网页版会把中文长查询退化成单字泛词
         # （「小学数学教师资格证面试 历年真题 试讲题目」只按「小学」检索，
@@ -1945,26 +2399,18 @@ def _web_search_checked(query, limit, engine):
     elif engine_key == "so360":
         try_engine("360搜索", _fetch_so360_results)
         if not pools:
-            raise ValueError(
-                "360 搜索未解析到结果（站点改版或访问受限）。可改用 engine=bing 重试，"
-                "或直接用 fetch_url 打开 https://www.so.com/s?q=关键词 自行提取。")
+            return _empty_search_result(query, "360搜索", diagnostics, engine_status)
     elif engine_key == "sogou":
         try_engine("搜狗", _fetch_sogou_results)
         if not pools:
-            raise ValueError(
-                "搜狗未解析到结果（站点改版、反爬拦截或访问受限）。可改用 engine=bing 重试，"
-                "或直接用 fetch_url 打开 https://www.sogou.com/web?query=关键词 自行提取。")
+            return _empty_search_result(query, "搜狗", diagnostics, engine_status)
     if not pools:
         # 显式 engine=ddg 绕过熔断（用户明确要求就试一次）；auto 回退遵守熔断
         try_engine("DuckDuckGo", lambda q, limit: _fetch_ddg_results(
             q, limit, ignore_breaker=(engine_key == "ddg")))
         if not pools:
-            detail = "；".join(diagnostics) or "无可用引擎"
-            providers = "DuckDuckGo" if engine_key == "ddg" else "搜狗 / Bing / 360搜索 / DuckDuckGo"
-            raise ValueError(
-                providers + " 未获得搜索结果（站点改版、网络受限或解析失败）：" + detail +
-                "。可直接用 fetch_url 打开 https://www.bing.com/search?q=关键词 ，"
-                "用 mode=text/regex 自行提取。")
+            label = "DuckDuckGo" if engine_key == "ddg" else "搜狗 / Bing / 360搜索 / DuckDuckGo"
+            return _empty_search_result(query, label, diagnostics, engine_status)
     engine_name = "+".join(name for name, _pool in pools) + (" 合并重排" if len(pools) > 1 else "")
     ranked = _relevance_rank(_merge_pools(pools, candidate_limit * 6), query, candidate_limit * 6)
     # site: 是明确的域名/路径约束，必须最先过滤（在任何条数裁剪之前）。
@@ -1990,10 +2436,12 @@ def _web_search_checked(query, limit, engine):
              if index < 20 and "sogou.com/link?" in str(url) else (title, url, snippet), grade)
             for index, ((title, url, snippet), grade) in enumerate(graded)
         ]
+        before_site = len(graded)
         graded = [(item, grade) for item, grade in graded
                   if any(in_site(item[1], site) for site in sites)]
-        if len(graded) != len(ranked):
-            diagnostics.append("已剔除不符合 site: 域名/路径约束的结果")
+        if len(graded) != before_site:
+            diagnostics.append(
+                f"site: 过滤保留 {len(graded)}/{before_site} 条（已剔除不符合域名/路径约束的结果）")
     strong = [item for item, grade in graded if grade >= 2]
     weak = [item for item, grade in graded if grade == 1]
     if strong:
@@ -2034,10 +2482,16 @@ def _web_search_checked(query, limit, engine):
         diagnostics.append("结果未完整匹配查询中的版本号/年份（" + ', '.join(sorted(entities)) +
                            "），可能是泛化结果；请调整关键词或用 site: 指定来源，并用 fetch_url 核验")
     lines = [f"[web_search] 查询: {query} | 共 {len(shown)} 条结果（{engine_name}，链接正文可用 fetch_url 抓取）"]
+    if engine_status:
+        lines.append(f"[web_search] 引擎: {_format_engine_health(engine_status)}")
     if diagnostics:
         lines.append("[web_search] 提示: " + "；".join(diagnostics))
     if not shown:
-        lines.append("[web_search] 未获得可靠结果；可能确实无结果、访问受限或解析失败，请更换关键词/引擎并核验")
+        # 候选池非空但被相关度/site: 过滤归零：引擎本身是好的，语义是 no_match；
+        # 否则按引擎失败码合并（能到这里说明 pools 非空，理论上恒有 ok，防御性合并）
+        codes = [code for code, _detail in engine_status.values()]
+        status = "no_match" if "ok" in codes else _merge_search_status([c for c in codes if c != "skipped"])
+        lines.append(f"[web_search] 未获得可靠结果 status={status}；{_SEARCH_STATUS_ADVICE[status]}，请更换关键词/引擎并核验")
     for index, item in enumerate(shown, start=1):
         title, url, snippet = item
         # 逐条标注相关性等级，避免模型把泛化结果当成权威来源直接引用
@@ -2061,7 +2515,7 @@ async def fetch_url(
     headers: Annotated[Optional[dict[str, str]], Field(max_length=64, description="附加请求头字符串键值对象")] = None,
     offset: Annotated[int, Field(strict=True, ge=0, description="GET/HEAD 文本字符偏移；按 next_offset 续读，每次重新请求")] = 0,
 ) -> str:
-    '抓取网页或 HTTP 接口，不执行 JavaScript。text 提取正文，html 返回原文，tag 简单选择器，regex 匹配原始响应。按 next_offset 续读仅支持 GET/HEAD；4xx/5xx 或部分响应会明确标记，不能当作完整成功结果。'
+    '抓取网页或 HTTP 接口，不执行 JavaScript。text 提取正文，html 返回原文，tag 简单选择器，regex 匹配原始响应。首行回显 mode= 与命中量；二进制内容、登录墙重定向、反爬验证页会明确标注。按 next_offset 续读仅支持 GET/HEAD；4xx/5xx 或部分响应会明确标记，不能当作完整成功结果。'
     return await asyncio.to_thread(
         _fetch_url_impl, url, mode, pattern, tag, max_chars, timeout_seconds,
         encoding, method, body, headers, offset)
@@ -2074,9 +2528,13 @@ async def web_open(
     offset: Annotated[int, Field(strict=True, ge=0, description="续读偏移；按上次返回的 next offset 传入")] = 0,
     max_links: Annotated[int, Field(strict=True, ge=0, le=50, description="同时返回的可跟进链接数，默认 20")] = 20,
     timeout_seconds: Annotated[float, Field(strict=True, ge=1, le=120, allow_inf_nan=False, description="整次操作时限秒数，默认 30")] = 30.0,
+    mode: Literal["text", "html", "tag", "regex"] = "text",
+    tag: Annotated[str, Field(max_length=4096, description="tag 模式：div、div#id、div.class，逗号分隔最多 20 个")] = "",
+    pattern: Annotated[str, Field(max_length=8192, description="regex 模式的原始响应正则，可用 (?s) 跨行")] = "",
 ) -> str:
-    """打开静态网页，返回标题、正文、分页偏移和编号链接；不执行 JavaScript。用 web_click 跟进链接编号。"""
-    return await asyncio.to_thread(_web_open_impl, url, max_chars, offset, max_links, timeout_seconds)
+    """打开静态网页，返回标题、正文、分页偏移和编号链接；不执行 JavaScript。mode 与 fetch_url 对齐（text/html/tag/regex，默认 text），链接编号区不受 mode 影响。用 web_click 跟进链接编号。"""
+    return await asyncio.to_thread(_web_open_impl, url, max_chars, offset, max_links, timeout_seconds,
+                                   mode, tag, pattern)
 
 
 @web_mcp_server.tool()
@@ -2087,9 +2545,13 @@ async def web_click(
     offset: Annotated[int, Field(strict=True, ge=0, description="目标页续读偏移")] = 0,
     max_links: Annotated[int, Field(strict=True, ge=0, le=50, description="目标页同时返回的可跟进链接数，默认 20")] = 20,
     timeout_seconds: Annotated[float, Field(strict=True, ge=1, le=120, allow_inf_nan=False, description="查找并打开链接的总时限秒数，默认 45")] = 45.0,
+    mode: Literal["text", "html", "tag", "regex"] = "text",
+    tag: Annotated[str, Field(max_length=4096, description="tag 模式：div、div#id、div.class，逗号分隔最多 20 个")] = "",
+    pattern: Annotated[str, Field(max_length=8192, description="regex 模式的原始响应正则，可用 (?s) 跨行")] = "",
 ) -> str:
-    """按 web_open 的链接编号打开目标页；会重新读取来源页，因此页面变动时请重新 web_open。"""
-    return await asyncio.to_thread(_web_click_impl, url, link_id, max_chars, offset, max_links, timeout_seconds)
+    """按 web_open 的链接编号打开目标页；会重新读取来源页，因此页面变动时请重新 web_open。mode/tag/pattern 透传给目标页提取。"""
+    return await asyncio.to_thread(_web_click_impl, url, link_id, max_chars, offset, max_links, timeout_seconds,
+                                   mode, tag, pattern)
 
 
 @web_mcp_server.tool()
@@ -2110,8 +2572,28 @@ async def web_search(
     max_results: Annotated[int, Field(strict=True, ge=1, le=20, description="展示条数，默认 8；不改变候选池策略")] = 8,
     engine: Literal["auto", "sogou", "bing", "ddg", "so360"] = "auto",
 ) -> str:
-    '搜索候选网页，返回标题、链接和摘要；用 web_open 打开并跟进链接、web_find 定位正文。auto 中文查询以搜狗为主、英文以 Bing 为主，弱相关/偏薄时补其他引擎（Bing / 360 / DDG）；总预算 45 秒。[弱相关] 标记表示只部分命中查询词，引用前需核验。网页解析可能随搜索站点改版失效，空结果不证明网页不存在。'
+    '搜索候选网页，返回标题、链接和摘要；用 web_open 打开并跟进链接、web_find 定位正文。auto 中文查询以搜狗为主、英文以 Bing 为主，弱相关/偏薄时补其他引擎（Bing / 360 / DDG）；总预算 45 秒。[弱相关] 标记表示只部分命中查询词，引用前需核验。单引擎失败自动降级不抛错；结果附引擎健康摘要，0 结果时附 status=no_match/blocked/parse_error/network_error。网页解析可能随搜索站点改版失效，空结果不证明网页不存在。'
     return await asyncio.to_thread(_web_search_impl, query, max_results, engine)
+
+
+@web_mcp_server.tool()
+async def sleep_seconds(
+    seconds = 60.0,
+) -> str:
+    """休眠指定的秒数。
+    参数：
+        - seconds: 要休眠的秒数，必须为非负数。
+    返回：
+        - "已睡眠 {seconds} 秒，当前时间 Y/m/d H:M:S"
+    """
+    try:
+        seconds = float(seconds)
+        if seconds < 0:
+            raise ValueError("秒数必须为非负数")
+    except (ValueError, TypeError) as e:
+        raise ValueError("参数必须为有效的数字")
+    await asyncio.sleep(seconds)
+    return f"已睡眠 {seconds} 秒，当前时间 {datetime.now().strftime('%Y/%m/%d %H:%M:%S')}"
 
 
 # 运行服务器

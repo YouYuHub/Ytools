@@ -78,6 +78,36 @@ $fh-del-text: #cf222e;
   text-overflow: ellipsis;
 }
 
+// 作用域页签（本会话 / 全部文件）：胶囊小按钮，选中态用强调色描边
+.fh-scope-tabs {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.fh-scope-tab {
+  font-size: 11.5px;
+  line-height: 1;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+
+  &:hover {
+    color: var(--text);
+    border-color: var(--accent);
+  }
+
+  &.is-active {
+    color: var(--accent-contrast);
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+}
+
 .fh-file-list {
   // 列表限高取两者较小值：平时 50vh；矮视口下收缩，保证底部操作行（含筛选按钮）
   // 不被顶出视口——面板 fixed 在顶栏，滚页面救不回来，foot 出视口则按钮全部点不到

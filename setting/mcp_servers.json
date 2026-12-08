@@ -92,6 +92,7 @@
     "PipeIpcMcp": [],
     "WebServer": [
       "fetch_url",
+      "sleep_seconds",
       "web_click",
       "web_find",
       "web_open",

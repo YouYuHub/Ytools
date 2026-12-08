@@ -1124,6 +1124,10 @@ const api_url = (typeof location !== "undefined" && /^https?:$/.test(location.pr
   }
 
   // ---------- V2 文件历史版本链（docs/file_diff.md §9） ----------
+  // 全局文件库保留字 session_id（与后端 memory/file_history.GLOBAL_HISTORY_ID 同值）：
+  // 跨会话版本镜像，删除单个会话不影响；编辑页 ?session_id=file_global 即全局模式。
+  const FILE_HISTORY_GLOBAL_ID = "file_global";
+
   function listFileChanges(sessionId: any) {
     return request("/file_diff/list?session_id=" + encodeURIComponent(sessionId || "default"));
   }
@@ -1380,5 +1384,6 @@ const api_url = (typeof location !== "undefined" && /^https?:$/.test(location.pr
     fileCleanup,
     fileKeepAll,
     fileRevertAll,
+    FILE_HISTORY_GLOBAL_ID,
   };
 })(window);

@@ -1337,6 +1337,22 @@ class _HistoryPrefixCompactionView:
         return new_count > old_count
 
 
+def _with_migration_note(result: dict, migration: dict) -> dict:
+    """删除结果附带版本迁移摘要（前端 toast 可展示，失败仅提示不翻转成功）。"""
+    result = dict(result)
+    result["file_migration"] = migration
+    moved_files = int(migration.get("migrated_files") or 0)
+    moved_versions = int(migration.get("migrated_versions") or 0)
+    errors = list(migration.get("errors") or [])
+    if moved_files:
+        result["describe"] = (result.get("describe") or "") + (
+            f"；文件版本已同步全局库（{moved_files} 个文件/{moved_versions} 个版本），"
+            "可在文件编辑页面（全部文件）查看 diff")
+    elif errors:
+        result["describe"] = (result.get("describe") or "") + "；文件版本同步全局库部分失败，详见 file_migration"
+    return result
+
+
 class ChatMemoryManager:
     """工具调用历史管理器 - 持久化到文件，支持多会话隔离"""
 
@@ -4023,25 +4039,34 @@ class ChatMemoryManager:
         """
         from memory.session_archives import forget
         forget(session_id)
+        # 删除前把版本链并入全局文件库（编辑页“全部文件”不受影响）；
+        # 迁移失败只告警，绝不阻塞删除（用户删会话可能是为了释放空间）。
+        try:
+            from memory import file_history as _file_history
+            migration = _file_history.migrate_session_to_global(session_id)
+        except Exception as exc:
+            migration = {"migrated_files": 0, "migrated_versions": 0,
+                         "skipped_dup": 0, "skipped_quota": 0, "errors": [str(exc)]}
         from memory.storage_layout import session_root
         directory = session_root(HISTORY_ROOT, session_id)
         if directory is None:
             # 离线库模式：逐个删除根目录布局的会话文件。
-            return ChatMemoryManager._delete_session_data_offline(session_id)
+            return _with_migration_note(
+                ChatMemoryManager._delete_session_data_offline(session_id), migration)
         resolved = directory.resolve()
         if (directory.is_symlink() or getattr(directory, "is_junction", lambda: False)()
                 or not resolved.is_relative_to((HISTORY_ROOT / "users").resolve())):
             raise ValueError("会话目录越界，拒绝删除")
         if not directory.exists():
-            return {
+            return _with_migration_note({
                 "state": "succeed",
                 "describe": f"会话 {session_id} 的账号目录不存在",
-            }
+            }, migration)
         _delete_path_with_retry(directory, recursive=True)
-        return {
+        return _with_migration_note({
             "state": "succeed",
             "describe": f"已删除账号会话目录 {directory.name}",
-        }
+        }, migration)
 
     @staticmethod
     def _delete_session_data_offline(session_id: str) -> dict:
@@ -4206,6 +4231,13 @@ def _resolve_import_target(
     from memory.storage_layout import identity
     from memory.session_catalog import get, BLOCKED
     from security.principal import current
+    # 全局文件库保留字不可作为会话 ID（否则该会话会屏蔽全局 diff 视图）：
+    # 强制走改名分支（追加时间戳），与同名冲突同一处理。
+    try:
+        from memory.file_history import GLOBAL_HISTORY_ID
+        reserved = (base_id == GLOBAL_HISTORY_ID)
+    except Exception:
+        reserved = False
     store = identity()
     row = get(store, base_id) if store else None
     principal = current()
@@ -4214,18 +4246,18 @@ def _resolve_import_target(
     # Do not inspect another account's files to decide whether to make a copy.
     retired = bool(row and row["state"] in BLOCKED)
     target_file = None if (foreign or row is None) else _get_chat_history_file(base_id)
-    if overwrite and not foreign and row is not None:
+    if overwrite and not foreign and row is not None and not reserved:
         if retired:
             raise ValueError("已删除会话 ID 不能覆盖复用，请选择另存")
         return base_id, target_file, False
-    if row is None and not foreign:
+    if row is None and not foreign and not reserved:
         if store is not None:
             # 全新 ID：调用方随后 authorize(create=True) 注册；路径在注册后才有效。
             return base_id, None, False
         # 离线库模式：按文件存在性判定冲突。
         if overwrite or not _get_chat_history_file(base_id).exists():
             return base_id, None, False
-    elif not foreign and not target_file.exists() and not retired:
+    elif not reserved and not foreign and not target_file.exists() and not retired:
         return base_id, target_file, False
     # 同名冲突：追加时间戳（同一秒再次冲突时递增序号）
     counter = 0

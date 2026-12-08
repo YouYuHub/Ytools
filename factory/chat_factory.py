@@ -829,6 +829,16 @@ def _build_sub_agent_contexts(
     """
     limits = load_sub_agent_limits()
     used_agent_ids: set[str] = {call[4] for call in sub_agent_calls if call[4]}
+    try:
+        # 新派发同时避开已落盘 ID：否则撞车会静默覆盖另一个子智能体的
+        # 可续跑状态（旧脚注随即指向错误的状态文件）。读盘失败不阻断派发。
+        from memory.sub_agent_store import state_dir as _sub_agent_state_dir
+        _state_dir = _sub_agent_state_dir(session_id)
+        if _state_dir.is_dir():
+            used_agent_ids.update(
+                path.name[:-len(".json")] for path in _state_dir.glob("agent_*.json"))
+    except (ValueError, OSError):
+        pass
     contexts: list["SubAgentContext"] = []
     # 派发层 read_media 可见性按"实际执行子任务的模型"判定：
     # sub_agent_model 独立子模型支持视觉 → 注入；父级/子模型不支持视觉 → 不注入
@@ -2735,7 +2745,7 @@ async def _run_chat_generation(
                         if resume_state is None:
                             builtin_results.append({"index": idx, "tool_call": tc, "tool_name": tn,
                                                     "tool_args": ta, "result": {"error":
-                                                        f"子智能体 {resume_agent_id} 没有可接续的状态（可能已被删除轮次回滚清理），请不传 agent_id 重新派发"},
+                                                        f"子智能体 {resume_agent_id} 没有可接续的状态（可能已被删除轮次回滚清理，或会话来自分享导入——导入包不含接续状态），请不传 agent_id 重新派发"},
                                                     "error": None})
                             continue
                         seen_resume_agent_ids.add(resume_agent_id)

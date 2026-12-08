@@ -78,6 +78,18 @@ body.eh-page {
   text-overflow: ellipsis;
 }
 
+// 全局库徽标（?session_id=file_global）：与文件名同行，提示版本跨会话保留
+.eh-global-badge {
+  flex: none;
+  font-size: 11px;
+  line-height: 1;
+  padding: 3px 8px;
+  border-radius: 999px;
+  color: var(--accent-contrast);
+  background: var(--accent);
+  white-space: nowrap;
+}
+
 .eh-bar {
   display: flex;
   align-items: center;

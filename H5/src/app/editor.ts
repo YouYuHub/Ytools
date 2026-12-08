@@ -1,6 +1,6 @@
 /**
  * 独立文件 diff 编辑器页（editor.html），V2.3 全文可编辑：
- * - URL 参数：?session_id=xxx&key=xxxxxxxx
+ * - URL 参数：?session_id=xxx&key=xxxxxxxx（session_id=file_global 为全局库模式）
  * - 全文视图：基线全文 + 差异标记（full_view rows）；ctx 行 / add 行均可编辑
  *   （编辑非差异行不改变 diff 语义，保存整体入链 user_edit 版本）；
  *   del 行红块只读无行号
@@ -16,6 +16,9 @@
   const params = new URLSearchParams(location.search);
   const sessionId = params.get("session_id") || "default";
   const fileKey = params.get("key") || "";
+  // 全局模式：session_id 为保留字时读写跨会话全局库（删除会话不影响）；
+  // 版本 round 全 0 → 轮次回退下拉自动隐藏；回退到基线/保存/撤回/保留照常可用。
+  const isGlobalScope = sessionId === (API as any).FILE_HISTORY_GLOBAL_ID;
   const HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
   // diff 文件后缀 → Prism 语言名（与 messages.js DIFF_FILE_EXTS 同口径）
@@ -316,6 +319,11 @@
       (st.kept ? " · 已保留（新代跟踪中）" : "") + (st.lang ? " · " + st.lang : ""));
     dom.titleWrap.appendChild(strong);
     dom.titleWrap.appendChild(sub);
+    if (isGlobalScope) {
+      const badge = el("span", "eh-global-badge", "全部文件");
+      badge.title = "跨会话全局文件库：含各会话同步/迁移来的版本，删除单个会话不影响";
+      dom.titleWrap.appendChild(badge);
+    }
   }
 
   function renderBar() {

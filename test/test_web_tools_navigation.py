@@ -199,14 +199,16 @@ class JsHandoffTests(unittest.TestCase):
         self.assertTrue(s._detect_js_app('<script>window.__NEXT_DATA__={}</script>'))
         self.assertEqual(s._detect_js_app("<main><p>普通正文</p></main>"), "")
 
-    def test_empty_text_with_js_marker_points_to_browser_tools(self):
+    def test_empty_text_with_js_marker_points_to_in_toolset_links(self):
+        # JS 应用不再推荐本服务不存在的 browser_* 工具，只给工具集内链路
         html = ('<html><body><div id="react-root"></div>'
                 '<script src="/_next/static/app.js"></script></body></html>')
         with patch.object(s, "_http_request", return_value=_response(html)):
             result = s._web_open_impl("https://test.example/app")
-        self.assertIn("browser_navigate", result)
-        self.assertIn("browser_snapshot", result)
+        self.assertNotIn("browser_navigate", result)
+        self.assertNotIn("browser_snapshot", result)
         self.assertIn("react-root", result)
+        self.assertIn("mode=html/tag", result)
 
 
 class SearchFallbackTests(unittest.TestCase):

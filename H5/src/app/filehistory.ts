@@ -20,6 +20,23 @@
   let panelFiles: any = [];          // /file_diff/list 结果缓存
   let extFilter: any = [];           // 后缀筛选：已选小写后缀数组（[] = 全部；"" 表示“无后缀”；按点选顺序排列，用于按钮文案）
   let editorState: any = null;       // 打开的编辑器状态 {key, displayPath, baselineV, currentV, hash, rows, hunks}
+  // 面板作用域：session = 仅当前会话；global = 跨会话全局文件库（删除会话不影响）。
+  // 批量保留/撤回/清理是会话工作流概念，全局页签只做浏览入口（点文件进编辑器全局模式）。
+  const FH_SCOPE_KEY = "ytools-fh-scope";
+  let panelScope: string = "session";
+  try {
+    if (localStorage.getItem(FH_SCOPE_KEY) === "global") panelScope = "global";
+  } catch (_) { /* 隐私模式无 localStorage：回落本会话 */ }
+  let panelRequestSeq = 0;           // 页签快速切换时的请求序号，过期响应直接丢弃
+
+  /** 当前作用域对应的 session_id（全局页签用保留字寻址全局库）。 */
+  function scopeSessionId(): any {
+    return panelScope === "global" ? (API as any).FILE_HISTORY_GLOBAL_ID : state.sessionId;
+  }
+
+  function isGlobalScope(): boolean {
+    return panelScope === "global";
+  }
 
   // ---------- 解析 unified diff → 行序列（与后端 difflib 输出强约定） ----------
   const HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
@@ -342,7 +359,8 @@
     if (!listNode) return;
     listNode.innerHTML = "";
     if (!panelFiles.length) {
-      listNode.appendChild(el("div", "fh-empty", "本会话还没有文件变更记录"));
+      listNode.appendChild(el("div", "fh-empty",
+        isGlobalScope() ? "全局库还没有文件记录（新版本会自动同步进来）" : "本会话还没有文件变更记录"));
       if (footNode) footNode.classList.add("hidden");
       closeFilterMenu(); // 列表清空时菜单无意义，一并收起
       return;
@@ -395,6 +413,7 @@
     App.closeMenus && App.closeMenus();
     if (hidden) {
       panel.classList.remove("hidden");
+      syncScopeTabs();
       const stats: any = document.getElementById("fileChangesStats");
       stats.textContent = "加载中...";
       refreshPanelData();
@@ -426,23 +445,62 @@
   }
 
   function refreshPanelData(): void {
-    API.listFileChanges(state.sessionId).then(function (data: any) {
+    const scope = panelScope;
+    const seq = ++panelRequestSeq;
+    API.listFileChanges(scopeSessionId()).then(function (data: any) {
+      if (seq !== panelRequestSeq || scope !== panelScope) return; // 页签已切换：过期响应丢弃
       panelFiles = data.files || [];
       const s = data.stats || {};
       const stats = document.getElementById("fileChangesStats");
       if (stats) {
         stats.textContent = panelFiles.length
-          ? `${s.total} 个未决文件 · +${s.added} -${s.removed} 行`
-          : "暂无未决变更";
+          ? (isGlobalScope()
+            ? `共 ${s.total} 个文件 · +${s.added} -${s.removed} 行`
+            : `${s.total} 个未决文件 · +${s.added} -${s.removed} 行`)
+          : (isGlobalScope() ? "全局库暂无文件记录" : "暂无未决变更");
       }
       renderPanel();
-      // 面板数据与顶栏徽标同步刷新（保留/撤回/清档后红点数字立即反映）
-      refreshBadge(data);
+      if (!isGlobalScope()) {
+        // 面板数据与顶栏徽标同步刷新（保留/撤回/清档后红点数字立即反映）；
+        // 全局页签不管徽标（徽标恒为本会话口径）
+        refreshBadge(data);
+      }
     }).catch(function (err: any) {
+      if (seq !== panelRequestSeq || scope !== panelScope) return;
       const stats = document.getElementById("fileChangesStats");
       if (stats) stats.textContent = "加载失败：" + err.message;
       renderPanel();
     });
+  }
+
+  /** 切换面板作用域页签（本会话/全部文件）：重拉列表，偏好落盘。 */
+  function setPanelScope(scope: any): void {
+    const next = scope === "global" ? "global" : "session";
+    if (next === panelScope) return;
+    panelScope = next;
+    try { localStorage.setItem(FH_SCOPE_KEY, next); } catch (_) { /* ignore */ }
+    extFilter = [];
+    closeFilterMenu();
+    syncScopeTabs();
+    const stats = document.getElementById("fileChangesStats");
+    if (stats) stats.textContent = "加载中...";
+    refreshPanelData();
+  }
+
+  function syncScopeTabs(): void {
+    const tabs = document.querySelectorAll("[data-fh-scope]");
+    for (let i = 0; i < tabs.length; i++) {
+      const tab = tabs[i] as HTMLElement;
+      const active = tab.getAttribute("data-fh-scope") === panelScope;
+      tab.classList.toggle("is-active", active);
+      tab.setAttribute("aria-selected", active ? "true" : "false");
+    }
+    // 全局页签隐藏批量操作（会话工作流概念；清理留档会删归档，与“保留”相悖）
+    const bulkIds = ["fileChangesKeepAll", "fileChangesRevertAll", "fileChangesCleanup"];
+    for (const id of bulkIds) {
+      const btn = document.getElementById(id);
+      if (btn) btn.classList.toggle("hidden", isGlobalScope());
+    }
   }
 
   /** 全部保留：所有未决变更封版为新代基线（防误触二次确认）。 */
@@ -508,7 +566,7 @@
 
   // ---------- 独立编辑器页（editor.html） ----------
   function openEditor(key: any): void {
-    const url = "editor.html?session_id=" + encodeURIComponent(state.sessionId || "default")
+    const url = "editor.html?session_id=" + encodeURIComponent(scopeSessionId() || "default")
       + "&key=" + encodeURIComponent(key);
     // 不能用 noopener 打开（该模式下 window.open 同步返回 null，无法区分拦截与否）；
     // 打开成功后立即与 opener 断开，兼顾安全与检测
@@ -537,6 +595,9 @@
     askConfirm: askConfirm, // 通用二次确认框（轮次汇总保留/撤销复用）
     collectFileExts: collectFileExts, // 测试钩子：后缀选项统计
     matchExtFilter: matchExtFilter,   // 测试钩子：后缀命中判断
+    setPanelScope: setPanelScope,     // 测试钩子：面板作用域切换
+    getPanelScope: function () { return panelScope; },
+    isGlobalScope: isGlobalScope,
   };
 
   // DOM 初始化只执行一次：防止脚本被重复引入/重复执行时事件翻倍
@@ -560,6 +621,15 @@
         closePanel();
       }
     });
+    // 作用域页签：本会话 / 全部文件（全局库），切换重拉列表
+    const scopeTabs = document.querySelectorAll("[data-fh-scope]");
+    for (let i = 0; i < scopeTabs.length; i++) {
+      scopeTabs[i].addEventListener("click", function (e: any) {
+        e.stopPropagation();
+        setPanelScope((e.currentTarget as HTMLElement).getAttribute("data-fh-scope"));
+      });
+    }
+    syncScopeTabs();
     // 清理留档 / 全部保留 / 全部撤回 入口
     const cleanupBtn = document.getElementById("fileChangesCleanup");
     if (cleanupBtn) {

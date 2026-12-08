@@ -510,3 +510,46 @@ node H5/test_browser/patch_diff_fixture.cjs
 实施验证记录：前端全量 733 项通过；Windows 后端全量 2030 项通过、11 项跳过，最终相关专项另行复核；Linux/WSL 的补丁、diff、版本结果专项 40 项通过。浏览器已核对实时、历史与子任务三条入口、逐文件展开与 Prism 高亮、回滚提示和深浅主题，无控制台错误。
 
 `read_file` 现已在读取前检查 64 MiB 上限，并在读取时再次限制字节数；模型调用链中的返回字符预算还会随当前模型窗口收紧。
+
+## 11. 全局文件历史库（2026-12-08）：删除会话不影响编辑页
+
+背景：版本链原来只存会话目录（`files/file_diffs/`），删会话即删链；编辑页
+`editor.html?session_id=...` 强依赖会话存活。本节把"整文件 diff 编辑"能力解耦为
+跨会话全局库：删单个会话后，仍可在文件编辑页面（全部文件）查看/回退 diff。
+
+### 11.1 存储与寻址
+
+- 保留字 `session_id=file_global`（`memory/file_history.GLOBAL_HISTORY_ID`）寻址全局库，
+  复用全部读写链路（`_root_dir` 分支），会话链零改动。
+- 全局根：账号模式 `history_files/users/<uid>/file_history/`（用户级隔离），
+  离线模式 `history_files/file_history/`。账号注销整目录删除，全局库同去。
+- 防冲突两道：已登记的真实会话优先（`_session_registered` 守卫）；导入保留字 ID
+  强制改名（`_resolve_import_target`）。新建会话 ID 永不取保留字。
+
+### 11.2 双写与删除迁移
+
+- `record_change` 双写：会话链（不变）+ 全局链（`round=0`，真实来源记
+  `source_session`/`source_round`）。镜像失败只告警，不影响主写与模型调用。
+- 删除会话前 `migrate_session_to_global` 把缺失版本并入全局库（按内容 hash 去重，
+  已双写的跳过；代边界展平，保留原时间戳/来源/角色；配额仍 enforce）。
+  迁移失败不阻塞删除，结果进 `file_migration` 摘要。
+- 上线前老链不回填：只从新版本开始积累 + 删除时迁移。全局链不设 512 版本上限
+  （快照按内容去重、列表读索引），配额与单文件上限不变。
+- 会话内编辑器操作（保存/回退/撤回/保留）只写会话链；全局链下次写入时经
+  external 探测自愈（反之亦然）。`round_diff`/`rounds_touched` 仍只走会话链。
+
+### 11.3 前端
+
+- 文件变更面板加"本会话/全部文件"页签（偏好落盘 `ytools-fh-scope`），全部文件页签
+  隐藏批量保留/撤回/清理（会话工作流概念；清理会删归档，与"保留"相悖）。
+- 编辑页 `?session_id=file_global` 即全局模式：标题挂"全部文件"徽标；版本 round
+  全 0 → 轮次回退下拉自动隐藏；回退到基线/保存/撤回/保留照常可用。
+- 删除确认弹窗：被删会话确有文件改动时追加"文件版本将同步到全局库，可在文件
+  编辑页面查看 diff（含 N 个文件数）"；无改动/查询失败保持原文案。
+
+### 11.4 验证入口
+
+```powershell
+python -B -m pytest test/test_file_history_global.py test/test_file_history.py test/test_chat_share.py -q
+npm.cmd test --prefix H5
+```

@@ -296,8 +296,8 @@
     // 沙箱 iframe 中执行（运行时与消息交互在 messages.js 的沙箱链路完成）。
     // data-canvas-code 存源码原文；图片视图初始为「未运行」占位，代码视图
     // 与 SVG 控件同款（等宽 + 滚动 + 复制代码）；「截图」按钮在运行后可用，
-    // 复用 SVG 控件的导出链路（canvas 像素直接 toBlob）；「重置」清空画布
-    // 回到未运行占位（与「停止」的区别：不移除已执行的判断，纯视觉复位）。
+    // 复用 SVG 控件的导出链路（canvas 像素直接 toBlob）；「重置」回到初始
+    // 运行态（清旧 iframe/日志/截图后立即重跑，免二次确认；从未运行则保持占位）。
     let canvasWidgetSeq = 0;
     function buildCanvasWidget(code) {
         const esc = escapeHtml;
@@ -316,7 +316,7 @@
             '<button type="button" class="md-svg-btn md-canvas-run" data-canvas-action="run">▶ 运行</button>' +
             '<button type="button" class="md-svg-btn" data-canvas-action="shot" title="导出当前画布为 PNG">截图</button>' +
             '<button type="button" class="md-svg-btn" data-canvas-action="full" title="全屏显示画布（Esc 退出）">' + FULLSCREEN_ICON_EXPAND + ' 全屏</button>' +
-            '<button type="button" class="md-svg-btn" data-canvas-action="reset" title="清空画布回到未运行状态">↺ 重置</button>' +
+            '<button type="button" class="md-svg-btn" data-canvas-action="reset" title="重置并重新运行脚本">↺ 重置</button>' +
             '<button type="button" class="md-svg-btn" data-svg-action="copy-code">复制代码</button>' +
             "</div>" +
             "</div>" +

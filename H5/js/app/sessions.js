@@ -927,6 +927,7 @@
             "删除后将无法恢复这些会话及其历史记录（含上传数据目录），确定继续吗？";
         deleteModal.classList.remove("hidden");
         deleteModal.setAttribute("aria-hidden", "false");
+        augmentDeleteModalWithFileInfo(state.pendingBulkDelete.slice());
     }
     async function confirmBulkDelete() {
         const ids = state.pendingBulkDelete;
@@ -1084,6 +1085,7 @@
         state.pendingDelete = { id: id, node: node };
         deleteModal.classList.remove("hidden");
         deleteModal.setAttribute("aria-hidden", "false");
+        augmentDeleteModalWithFileInfo([id]);
     }
     function closeDeleteModal() {
         // 恢复弹窗默认文案（批量删除共用弹窗后，取消/确认都要还原标题与说明）
@@ -1095,8 +1097,49 @@
             descNode.textContent = "删除后将无法恢复该会话及其历史记录，确定继续吗？";
         state.pendingBulkDelete = null;
         state.pendingDelete = null;
+        deleteModalFileSeq++; // 作废在途的文件数查询
         deleteModal.classList.add("hidden");
         deleteModal.setAttribute("aria-hidden", "true");
+    }
+    let deleteModalFileSeq = 0;
+    // 删除确认弹窗的文件版本提示：被删会话确有文件改动时，说明版本将同步
+    // 全局库、可在文件编辑页面查看（查询失败/无改动则保持默认文案）。
+    function augmentDeleteModalWithFileInfo(ids) {
+        const targets = (ids || []).filter(Boolean);
+        if (!targets.length)
+            return;
+        const token = ++deleteModalFileSeq;
+        Promise.all(targets.map(function (id) {
+            return API.listFileChanges(id).then(function (data) {
+                return { id: id, total: ((data && data.files) || []).length };
+            }).catch(function () { return { id: id, total: 0 }; });
+        })).then(function (results) {
+            if (token !== deleteModalFileSeq)
+                return;
+            if (deleteModal.classList.contains("hidden"))
+                return;
+            const touched = results.filter(function (r) { return r.total > 0; });
+            if (!touched.length)
+                return;
+            // 仍是同一批待删目标才更新文案（用户可能已取消重开）
+            const pendingIds = state.pendingBulkDelete && state.pendingBulkDelete.length
+                ? state.pendingBulkDelete.slice().sort().join(",")
+                : (state.pendingDelete ? state.pendingDelete.id : "");
+            if (!pendingIds || pendingIds !== targets.slice().sort().join(","))
+                return;
+            const descNode = deleteModal.querySelector("p");
+            if (!descNode)
+                return;
+            if (targets.length === 1) {
+                descNode.textContent = "删除后将无法恢复该会话及其历史记录；该会话 " + touched[0].total +
+                    " 个文件的版本将同步到全局库，可在文件编辑页面查看 diff，确定继续吗？";
+            }
+            else {
+                const files = touched.reduce(function (n, r) { return n + r.total; }, 0);
+                descNode.textContent = "删除后将无法恢复这些会话及其历史记录（含上传数据目录）；所选 " +
+                    touched.length + " 个会话（共 " + files + " 个文件）的版本将同步到全局库，可在文件编辑页面查看 diff，确定继续吗？";
+            }
+        });
     }
     // 删除成功（含幂等 404）后的本地清理：行、缓存、标题覆盖、当前会话择路。
     function applyDeletedSession(pending) {

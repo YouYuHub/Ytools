@@ -38,6 +38,14 @@ from memory.storage_layout import safe_session_id
 HISTORY_DIFF_ROOT = Path(__file__).resolve().parents[1] / "history_files" / "session_files"
 DIFF_DIRECTORY_NAME = "file_diffs"
 
+# 全局文件历史库：跨会话的版本镜像，删除单个会话不影响。
+# 复用全部读写链路（以保留字 session_id 寻址全局根），会话链保持不变：
+# - record_change 双写（会话链 + 全局链，全局版本带 source_session/source_round）；
+# - 删除会话前把缺失版本并入全局库（按内容 hash 去重，已双写的跳过）；
+# - 编辑页 ?session_id=file_global 即全局模式（轮次下拉自动隐藏，round 全 0）。
+GLOBAL_HISTORY_ID = "file_global"
+GLOBAL_HISTORY_DIRNAME = "file_history"
+
 # 逐行展示使用小预算；完整快照由 file_snapshots.MAX_BYTES 单独限制。
 _FILE_HISTORY_MAX_TEXT_CHARS = 256 * 1024   # 逐行 diff/编辑视图预算；更大文本使用压缩快照
 _FILE_HISTORY_MAX_VERSIONS = 512            # 自动记录上限；不自动删除可回退版本
@@ -84,10 +92,46 @@ def _session_lock(session_id: str):
 
 
 def _root_dir(session_id: str) -> Path:
+    if _is_global_scope_id(session_id) and not _session_registered(session_id):
+        # 全局库：已登记的真实会话优先（导入保留字会被强制改名，见
+        # _resolve_import_target；此处是第二道防线，防历史脏数据屏蔽全局视图）
+        return _global_root_dir()
     from security.authorization import session as authorize_session
     authorize_session(session_id)
     from memory.storage_layout import files_path
     return files_path(HISTORY_DIFF_ROOT.parent, session_id) / DIFF_DIRECTORY_NAME
+
+
+def _is_global_scope_id(session_id: str) -> bool:
+    """是否为全局文件库保留字（与 safe_session_id 同口径比较）。"""
+    return safe_session_id(session_id) == GLOBAL_HISTORY_ID
+
+
+def _session_registered(session_id: str) -> bool:
+    """该 ID 是否对应已登记的真实会话（全局保留字冲突时真实会话优先）。"""
+    try:
+        from memory.storage_layout import session_root
+        return session_root(HISTORY_DIFF_ROOT.parent, session_id) is not None
+    except ValueError:
+        return False
+    except Exception:
+        # 身份/目录异常：走正常会话路径，让授权层按原语义报错
+        return True
+
+
+def _global_root_dir() -> Path:
+    """全局文件库根目录（用户级隔离）：账号模式 users/<uid>/file_history/，
+    离线/单机模式 history_files/file_history/。"""
+    from memory.storage_layout import identity
+    store = identity()
+    if store is None:
+        return HISTORY_DIFF_ROOT.parent / GLOBAL_HISTORY_DIRNAME
+    from security.principal import current
+    principal = current()
+    user_id = principal.user_id if principal is not None else ""
+    if not re.fullmatch(r"[0-9a-f]{32}", user_id or ""):
+        raise PermissionError("全局文件库需要用户身份")
+    return HISTORY_DIFF_ROOT.parent / "users" / user_id / GLOBAL_HISTORY_DIRNAME
 
 
 def file_key(path: str) -> str:
@@ -682,8 +726,15 @@ def _recompute_total(meta: dict[str, Any]) -> None:
     meta["total"] = total
 
 
-def record_change(
-    session_id: str,
+def _source_extra(source_session: str | None, source_round: int | None) -> dict[str, Any]:
+    """全局镜像版本的来源标注（会话链传 None，不写多余字段）。"""
+    if not source_session:
+        return {}
+    return {"source_session": source_session, "source_round": int(source_round or 0)}
+
+
+def _record_change_to_scope(
+    scope_id: str,
     *,
     path: str,
     display_path: str,
@@ -696,19 +747,24 @@ def record_change(
     old_exists: bool | None = None,
     new_exists: bool | None = None,
     old_encoding: str | None = None,
+    source_session: str | None = None,
+    source_round: int | None = None,
 ) -> dict[str, Any]:
-    """一次文件写入入链（chat_factory / sub_agent 消费点调用）。
+    """一次文件写入入链（作用域内核：会话链与全局镜像共用）。
 
     - 首次触碰：建代（gen0），基线 = 写前磁盘内容（新建文件为空串）；
     - 内容与最新版本相同 → 幂等跳过（返回 skipped）；
     - 写前内容与最新版本不符 → 先补记 role=external（外部改动探测）；
     - 任一端全文超过上限 → 不入链（返回 truncated，不破坏既有链）。
+    全局库（scope_id 为保留字）不设 512 版本上限：快照按内容去重、
+    列表读索引，开销可控；配额仍 enforce。
     """
-    with _session_lock(session_id):
+    with _session_lock(scope_id):
         key = file_key(path)
-        key_dir = _key_dir(session_id, key)
-        meta = _load_meta(session_id, key)
+        key_dir = _key_dir(scope_id, key)
+        meta = _load_meta(scope_id, key)
         result: dict[str, Any] = {"key": key, "path": path, "recorded": False}
+        src_extra = _source_extra(source_session, source_round)
 
         if old_text is None or new_text is None or max(len(old_text.encode('utf-8')),len(new_text.encode('utf-8'))) > file_snapshots.MAX_BYTES:
             result["skipped"] = "file_too_large"
@@ -722,7 +778,7 @@ def record_change(
         external_changed = bool(previous and (previous.get('hash') != old_hash or
             (old_exists is not None and previous.get('exists', bool(old_text)) != old_exists)))
         required_versions = 1 + (1 if previous is None or external_changed else 0)
-        if len(existing) + required_versions > _FILE_HISTORY_MAX_VERSIONS:
+        if not _is_global_scope_id(scope_id) and len(existing) + required_versions > _FILE_HISTORY_MAX_VERSIONS:
             result['skipped'] = 'history_version_limit'
             return result
         known = {item.get('hash') for item in (meta or {}).get('versions',[])}
@@ -732,7 +788,7 @@ def record_change(
             if digest not in known:
                 additional += len(file_snapshots.encode(text,len(text)>_FILE_HISTORY_MAX_TEXT_CHARS or '\r' in text))
         try:
-            file_snapshots.check_quota(_root_dir(session_id),additional)
+            file_snapshots.check_quota(_root_dir(scope_id),additional)
         except ValueError:
             result['skipped'] = 'history_quota_exceeded'
             return result
@@ -741,7 +797,7 @@ def record_change(
             meta = {
                 "version": _META_VERSION,
                 "key": key,
-                "session_id": safe_session_id(session_id),
+                "session_id": safe_session_id(scope_id),
                 "path": path,
                 "display_path": display_path,
                 "kept": False,
@@ -763,7 +819,7 @@ def record_change(
                 encoding=old_encoding or encoding, eol=eol,
                 prev_text=_read_version(meta, latest),
                 force=True,
-                extra={'exists':old_exists if old_exists is not None else bool(old_text)},
+                extra={'exists':old_exists if old_exists is not None else bool(old_text), **src_extra},
             )
             if external is not None:
                 result["external_snapshot"] = external["v"]
@@ -774,7 +830,7 @@ def record_change(
                 meta, old_text, role="baseline", tool=None,
                 round_number=int(round_number), encoding=old_encoding or encoding, eol=eol,
                 prev_text=None, force=True,
-                extra={'exists':old_exists if old_exists is not None else bool(old_text)},
+                extra={'exists':old_exists if old_exists is not None else bool(old_text), **src_extra},
             )
         else:
             prev_text = old_text
@@ -784,7 +840,7 @@ def record_change(
             round_number=int(round_number), encoding=encoding, eol=eol,
             prev_text=prev_text,
             force=old_exists is not None and new_exists is not None and old_exists != new_exists,
-            extra={'exists':new_exists if new_exists is not None else bool(new_text)},
+            extra={'exists':new_exists if new_exists is not None else bool(new_text), **src_extra},
         )
         if version is None:
             result["skipped"] = "unchanged"
@@ -796,6 +852,148 @@ def record_change(
         result["total"] = meta.get("total")
         _save_meta(meta)
         return result
+
+
+def record_change(
+    session_id: str,
+    *,
+    path: str,
+    display_path: str,
+    old_text: str | None,
+    new_text: str | None,
+    tool: str | None = None,
+    round_number: int = 0,
+    encoding: str = "utf-8",
+    eol: str = "LF",
+    old_exists: bool | None = None,
+    new_exists: bool | None = None,
+    old_encoding: str | None = None,
+) -> dict[str, Any]:
+    """一次文件写入入链（chat_factory / sub_agent 消费点调用，签名保持不变）。
+
+    会话链写入成功后，同步镜像到全局文件库（删除会话不影响编辑页）：
+    全局版本 round 记 0，真实来源记 source_session/source_round。
+    镜像失败只告警（配额/磁盘等），绝不影响会话链主写与模型工具调用。
+    """
+    kwargs: dict[str, Any] = dict(
+        path=path, display_path=display_path, old_text=old_text, new_text=new_text,
+        tool=tool, round_number=int(round_number), encoding=encoding, eol=eol,
+        old_exists=old_exists, new_exists=new_exists, old_encoding=old_encoding,
+    )
+    result = _record_change_to_scope(session_id, **kwargs)
+    if result.get("recorded") and not _is_global_scope_id(session_id):
+        try:
+            _record_change_to_scope(
+                GLOBAL_HISTORY_ID, **{**kwargs, "round_number": 0},
+                source_session=safe_session_id(session_id),
+                source_round=int(round_number),
+            )
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("全局文件库镜像失败（不影响会话链）: %s", exc)
+    return result
+
+
+def migrate_session_to_global(session_id: str) -> dict[str, Any]:
+    """删除会话前把该会话版本链并入全局库（按内容 hash 去重，已双写的跳过）。
+
+    - 逐文件按会话版本顺序追加缺失版本，保留原时间戳/来源会话/轮次/角色；
+    - 代边界展平（统一并入全局当前代，会话侧的 keep 锁定不迁移）；
+    - 单文件失败只记入 errors，不阻断其他文件；调用方不得因此阻塞删除。
+    返回 {migrated_files, migrated_versions, skipped_dup, skipped_quota, errors}。
+    """
+    summary: dict[str, Any] = {"migrated_files": 0, "migrated_versions": 0,
+                               "skipped_dup": 0, "skipped_quota": 0, "errors": []}
+    if _is_global_scope_id(session_id):
+        return summary
+    try:
+        keys = [item["key"] for item in list_files(session_id, hide_clean=False)]
+    except Exception as exc:
+        summary["errors"].append(f"读取会话版本列表失败: {exc}")
+        return summary
+    for key in keys:
+        try:
+            migrated, dup, quota = _migrate_key_to_global(session_id, key)
+        except Exception as exc:
+            summary["errors"].append(f"{key}: {exc}")
+            continue
+        summary["migrated_versions"] += migrated
+        summary["skipped_dup"] += dup
+        summary["skipped_quota"] += quota
+        if migrated:
+            summary["migrated_files"] += 1
+    return summary
+
+
+def _migrate_key_to_global(session_id: str, key: str) -> tuple[int, int, int]:
+    """迁移单个文件的缺失版本。返回 (migrated, skipped_dup, skipped_quota)。"""
+    with _session_lock(session_id):
+        src_meta = _load_meta(session_id, key)
+        if src_meta is None:
+            return (0, 0, 0)
+        payloads = []
+        for item in src_meta.get("versions") or []:
+            try:
+                text = _read_version(src_meta, item)
+            except (ValueError, OSError):
+                continue  # 快照损坏/缺失：跳过该版本
+            payloads.append((item, text))
+        path = src_meta.get("path", "")
+        display_path = src_meta.get("display_path", path)
+        encoding = src_meta.get("encoding", "utf-8")
+        eol = src_meta.get("eol", "LF")
+    if not payloads:
+        return (0, 0, 0)
+    migrated = skipped_dup = skipped_quota = 0
+    with _session_lock(GLOBAL_HISTORY_ID):
+        meta = _load_meta(GLOBAL_HISTORY_ID, key)
+        if meta is None:
+            meta = {
+                "version": _META_VERSION,
+                "key": key,
+                "session_id": GLOBAL_HISTORY_ID,
+                "path": path,
+                "display_path": display_path,
+                "kept": False,
+                "gens": [{"gen": 0, "at": now_str(), "round": 0,
+                          "reason": "global_mirror", "locked": False}],
+                "versions": [],
+            }
+        known = {item.get("hash") for item in meta.get("versions", [])}
+        for item, text in payloads:
+            digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+            if digest in known:
+                skipped_dup += 1
+                continue
+            try:
+                additional = len(file_snapshots.encode(
+                    text, len(text) > _FILE_HISTORY_MAX_TEXT_CHARS or "\r" in text))
+                file_snapshots.check_quota(_root_dir(GLOBAL_HISTORY_ID), additional)
+            except ValueError:
+                skipped_quota += 1
+                continue
+            prev = (meta.get("versions") or [None])[-1]
+            prev_text = _read_version(meta, prev) if prev is not None else None
+            version = _append_version(
+                meta, text, role=item.get("role") or "tool", tool=item.get("tool"),
+                round_number=0, encoding=item.get("encoding") or encoding,
+                eol=item.get("eol") or eol, prev_text=prev_text, force=True,
+                extra={
+                    "exists": item.get("exists", text != ""),
+                    "source_session": safe_session_id(session_id),
+                    "source_round": int(item.get("round") or 0),
+                    "at": item.get("at") or now_str(),
+                },
+            )
+            if version is None:
+                skipped_dup += 1
+                continue
+            known.add(digest)
+            migrated += 1
+        if migrated:
+            _recompute_total(meta)
+            _save_meta(meta)
+    return (migrated, skipped_dup, skipped_quota)
 
 
 # ---------------- 读接口 ----------------
@@ -828,6 +1026,8 @@ def read_content(session_id: str, key: str, v: int | None = None, offset=0, limi
             "tool": version["tool"],
             "round": version["round"],
             "at": version["at"],
+            "source_session": version.get("source_session"),
+            "source_round": version.get("source_round"),
             "encoding": version.get("encoding", "utf-8"),
             "eol": version.get("eol", "LF"),
             "kept": bool(meta.get("kept")),
@@ -1009,6 +1209,8 @@ def versions_of(session_id: str, key: str) -> list[dict[str, Any]]:
                 "tool": item.get("tool"), "round": item.get("round"),
                 "at": item.get("at"), "hash": item.get("hash"),
                 "added": item.get("added", 0), "removed": item.get("removed", 0),
+                "source_session": item.get("source_session"),
+                "source_round": item.get("source_round"),
                 "kept": bool(meta.get("kept")) and item["gen"] != (meta.get("gens") or [{}])[-1].get("gen"),
             }
             for item in meta.get("versions") or []

@@ -138,7 +138,7 @@ class FetchTests(unittest.TestCase):
         with patch.object(s, 'urlopen', side_effect=ssl_err), \
                 patch.object(s, '_dns_resolves', return_value=True):
             with self.assertRaisesRegex(ValueError, 'TLS 握手失败'):
-                s._http_request('https://test.example/')
+                s._http_request('https://tls-fake-host-xyz123.com/')
 
 
     def test_real_local_http_request_and_error_response(self):
@@ -309,9 +309,13 @@ class SearchTests(unittest.TestCase):
         self.assertIn('共 3 条', small); self.assertIn('共 20 条', large)
 
     def test_explicit_ddg_error_does_not_claim_bing_failed(self):
+        # 显式引擎失败不再抛错：返回 0 条 + 健康摘要 + status=blocked，不牵连 Bing
         with patch.object(s, '_fetch_ddg_results', side_effect=ValueError('验证码')):
-            with self.assertRaisesRegex(ValueError, 'DuckDuckGo 未获得搜索结果'):
-                s._web_search_impl('python', 8, 'ddg')
+            result = s._web_search_impl('python', 8, 'ddg')
+        self.assertIn('共 0 条', result)
+        self.assertIn('DuckDuckGo=blocked', result)
+        self.assertIn('status=blocked', result)
+        self.assertNotIn('Bing=', result)
 
 
 if __name__ == '__main__':

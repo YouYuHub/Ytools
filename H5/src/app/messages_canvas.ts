@@ -343,6 +343,46 @@
     }
   }
 
+  // 启动一次沙箱执行：清日志/建新 iframe/置运行态，源码实际下发由
+  // ready 握手完成（onCanvasMessage 收到 canvas-ready 后 post 源码）。
+  // needConfirm=true 仅用于用户首次点「运行」；重置复用同一源码重跑时
+  // 跳过二次确认（同一代码已获同意，且确认框会打断全屏内的重置操作）。
+  function startCanvasRun(block: any, needConfirm: boolean): boolean {
+    if (needConfirm && !window.confirm("在该沙箱中运行此 Canvas 脚本？\n（脚本在隔离 iframe 中执行，无法访问本页数据，但请注意其绘制/计算内容）")) {
+      return false;
+    }
+    const view = block.querySelector(".md-canvas-view");
+    if (!view) return false;
+    resetCanvasLog(block);
+    view.innerHTML = "";
+    view.appendChild(buildCanvasFrame());
+    block.dataset.canvasRan = "1";
+    setCanvasState(block, "running");
+    return true;
+  }
+
+  // 该块是否运行过（显式落盘标记，停止/完成/报错后依然成立）：
+  // 重置时据此决定是"重跑回初始运行态"还是"保持未运行占位"
+  function canvasHadRun(block: any): boolean {
+    if (block.dataset.canvasRan === "1") return true;
+    if (block.dataset.canvasState === "running") return true;
+    if (block.querySelector(".md-canvas-frame")) return true;
+    if (block.__canvasLogLines && block.__canvasLogLines.length > 0) return true;
+    return canvasShots.has(block.dataset.canvasId || "");
+  }
+
+  // 全屏保持：某些浏览器在移除全屏元素内的 iframe/重写内容时会顺带退出全屏；
+  // 若本次点击前后全屏丢失且块仍在文档中，趁点击手势有效立即重新进入。
+  // （用户按 Esc 退出时不会经过点击路径，不会被重新拉回。）无丢失时零开销。
+  function restoreFullscreenIfDropped(block: any, wasFullscreen: boolean) {
+    if (!wasFullscreen || document.fullscreenElement === block || !block.isConnected) return;
+    try {
+      block.requestFullscreen().then(function () {
+        syncCanvasFullscreenButtons();
+      }, function () { /* 保持退出态，不打扰 */ });
+    } catch (_) { /* 保持退出态 */ }
+  }
+
   // Canvas 控件交互（事件委托，与 SVG 控件同容器挂载）
   chatInner.addEventListener("click", async function(e: any) {
     const btn = e.target.closest("[data-canvas-action]");
@@ -356,40 +396,46 @@
     // 下发源码），这里只负责确认 + 建 iframe + 置运行态。
     if (action === "run") {
       if (block.dataset.canvasState === "running") {
+        const wasFullscreen = (document.fullscreenElement === block);
         setCanvasState(block, "idle");
         const frame = block.querySelector(".md-canvas-frame");
         if (frame) frame.remove();
+        // 停止的是旧运行：清掉挂起的截图导出（其响应来自旧 iframe，已收不到）
+        pendingCanvasExport.delete(block.dataset.canvasId || "");
         const view = block.querySelector(".md-canvas-view");
         if (view) {
           view.innerHTML = '<div class="md-canvas-placeholder">已停止 · 点击「▶ 运行」重新执行</div>';
         }
+        restoreFullscreenIfDropped(block, wasFullscreen);
         return;
       }
       // 运行确认：沙箱只禁 DOM 访问，脚本体本身无法预检
-      if (!window.confirm("在该沙箱中运行此 Canvas 脚本？\n（脚本在隔离 iframe 中执行，无法访问本页数据，但请注意其绘制/计算内容）")) {
-        return;
-      }
-      const view = block.querySelector(".md-canvas-view");
-      if (!view) return;
-      resetCanvasLog(block);
-      view.innerHTML = "";
-      view.appendChild(buildCanvasFrame());
-      setCanvasState(block, "running");
+      startCanvasRun(block, true);
       return;
     }
 
-    // 「重置」：任意状态下清空画布回到未运行占位（区别于「停止」：不要求
-    // 处于运行态），同时清掉上次运行的截图缓存，防止重置后截到旧图
+    // 「重置」：回到初始运行态——清掉旧 iframe/日志/截图后立即重新执行，
+    // 不需要再点「运行」（同一源码重跑，跳过二次确认）。从未运行过的块
+    // 无内容可重置，保持未运行占位。全屏内重置不退出全屏。
     if (action === "reset") {
+      const id = block.dataset.canvasId || "";
+      const rerun = canvasHadRun(block);
+      const wasFullscreen = (document.fullscreenElement === block);
       const frame = block.querySelector(".md-canvas-frame");
       if (frame) frame.remove();
-      canvasShots.delete(block.dataset.canvasId || "");
+      canvasShots.delete(id);
+      pendingCanvasExport.delete(id);
       resetCanvasLog(block);
-      setCanvasState(block, "idle");
-      const view = block.querySelector(".md-canvas-view");
-      if (view) {
-        view.innerHTML = '<div class="md-canvas-placeholder">未运行 · 点击「▶ 运行」在沙箱中执行脚本</div>';
+      if (!rerun) {
+        setCanvasState(block, "idle");
+        const view = block.querySelector(".md-canvas-view");
+        if (view) {
+          view.innerHTML = '<div class="md-canvas-placeholder">未运行 · 点击「▶ 运行」在沙箱中执行脚本</div>';
+        }
+      } else {
+        startCanvasRun(block, false);
       }
+      restoreFullscreenIfDropped(block, wasFullscreen);
       return;
     }
 

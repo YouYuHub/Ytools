@@ -528,6 +528,125 @@ class SessionGroupShareTests(unittest.TestCase):
         self.assertIn("state/permission_runtime.sqlite3", zipfile.ZipFile(io.BytesIO(response.body)).namelist())
 
 
-if __name__ == "__main__":
-    unittest.main()
+class SubAgentShareTests(unittest.TestCase):
+    """子智能体接续状态与分享/导入：导出不含、覆盖作废、手造包不注入、新 ID 避让落盘。"""
 
+    SID = 'subagentshare_ut'
+    AGENT = 'agent_abc12345'
+
+    def setUp(self):
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        (root / 'sidecars').mkdir(parents=True, exist_ok=True)
+        (root / 'lock').mkdir(parents=True, exist_ok=True)
+        (root / 'session_files').mkdir(parents=True, exist_ok=True)
+        self._patches = [
+            patch.object(cm, 'HISTORY_ROOT', root),
+            patch.object(cm, 'LOCK_ROOT', root / 'lock'),
+            patch.object(fm, 'HISTORY_ROOT', root / 'session_files'),
+        ]
+        for item in self._patches:
+            item.start()
+
+    def tearDown(self):
+        for item in self._patches:
+            item.stop()
+        self._tmp.cleanup()
+        self.loop.close()
+        asyncio.set_event_loop(None)
+
+    def _write_session(self, sid):
+        path = cm._get_chat_history_file(sid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = [
+            _meta_line(sid + ' 标题'),
+            json.dumps(_make_round(sid + ' 问', '答'), ensure_ascii=False),
+        ]
+        path.write_text('\n'.join(rows) + '\n', encoding='utf-8')
+
+    def _save_agent(self, sid, agent_id):
+        from memory import sub_agent_store as store
+        return store.save_state(sid, agent_id, {
+            'agent_id': agent_id, 'session_id': sid, 'status': 'done',
+            'created_at': 't0', 'updated_at': 't1', 'created_parent_round': 1,
+            'saved_parent_round': 1, 'invocation_count': 1, 'messages': [],
+            'todo': [], 'rounds_total': 2,
+        })
+
+    def test_01_export_excludes_sub_agent_states(self):
+        from memory import sub_agent_store as store
+        self._write_session(self.SID)
+        saved = self._save_agent(self.SID, self.AGENT)
+        self.assertTrue(saved.is_file())
+        zip_bytes, _name, _skipped = cm.export_sessions_to_zip([self.SID])
+        names = zipfile.ZipFile(io.BytesIO(zip_bytes)).namelist()
+        self.assertTrue(any(n.endswith('_chat.jsonl') for n in names))
+        self.assertFalse(any('sidecars' in n or 'sub_agents' in n for n in names),
+                         '导出包不应含接续状态：%s' % names)
+
+    def test_02_overwrite_import_retires_stale_states(self):
+        from memory import sub_agent_store as store
+        self._write_session(self.SID)
+        self._save_agent(self.SID, self.AGENT)
+        self.assertEqual(store.list_states(self.SID)['total'], 1)
+        payloads = {
+            self.SID + '_chat.jsonl': (
+                _meta_line(self.SID) + '\n' +
+                json.dumps(_make_round('覆盖问', '覆盖答'), ensure_ascii=False),
+                {}),
+        }
+        result = asyncio.run(cm.import_sessions_from_zip(
+            _build_zip_bytes(payloads), decisions={self.SID: 'overwrite'}))
+        self.assertEqual(len(result['imported']), 1)
+        # 旧接续状态已作废清理，不会被误接续
+        self.assertFalse(store.state_dir(self.SID).exists())
+        self.assertEqual(store.list_states(self.SID)['total'], 0)
+        self.assertIsNone(store.load_state(self.SID, self.AGENT))
+
+    def test_03_crafted_sidecars_entries_are_ignored(self):
+        from memory import sub_agent_store as store
+        self._write_session(self.SID)
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(self.SID + '_chat.jsonl',
+                        _meta_line(self.SID) + '\n' +
+                        json.dumps(_make_round('问', '答'), ensure_ascii=False))
+            # 手造恶意条目：试图注入接续状态
+            zf.writestr('sidecars/sub_agents/agent_evil0001.json', '{"agent_id": "agent_evil0001"}')
+            zf.writestr('manifest.json', json.dumps(
+                {'version': 1, 'sessions': [{
+                    'session_id': self.SID, 'filename': self.SID + '_chat.jsonl',
+                    'title': 't', 'upload_id': self.SID}]}, ensure_ascii=False))
+        result = asyncio.run(cm.import_sessions_from_zip(
+            buffer.getvalue(), decisions={self.SID: 'overwrite'}))
+        self.assertEqual(len(result['imported']), 1)
+        self.assertFalse(store.state_dir(self.SID).exists())
+        self.assertEqual(store.list_states(self.SID)['total'], 0)
+
+    def test_04_new_ids_avoid_on_disk_states(self):
+        from factory import chat_factory as cf
+        from factory.agent_runtime import sub_agent as sub
+        self._write_session(self.SID)
+        self._save_agent(self.SID, self.AGENT)
+        seen_existing = {}
+
+        def spy_new_agent_id(existing=None):
+            seen_existing['existing'] = set(existing or set())
+            return sub.new_agent_id(existing)
+
+        calls = [(0, {'id': 'call_1'}, 'task', None, None, None)]
+        with patch.object(cf, 'new_agent_id', side_effect=spy_new_agent_id):
+            contexts = cf._build_sub_agent_contexts(
+                calls, round_tools=[], round_tool_servers={},
+                session_id=self.SID, session_chat_memory=None,
+                stream=None, stop_checker=lambda: False)
+        self.assertEqual(len(contexts), 1)
+        self.assertIn(self.AGENT, seen_existing['existing'],
+                      '新派发应避开已落盘 ID，防止覆盖他人接续状态')
+        self.assertNotEqual(contexts[0].agent_id, self.AGENT)
+
+
+if __name__ == '__main__':
+    unittest.main()

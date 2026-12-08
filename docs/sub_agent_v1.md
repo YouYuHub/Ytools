@@ -628,6 +628,7 @@ V1 原语义“一次调用、一次销毁”不变；新增可选的显式接�
 - 导入：`_retire_import_sidecars` 连带作废旧 `sub_agents/`（导出包本就不含 sidecars，导入会话天然从零开始；覆盖导入时旧状态残留会被误接续）。
 - 删除会话：账号模式整目录删（含 sidecars）；离线模式逐项删时补上 `sub_agents/` 目录。
 - 导出分享包不含子智能体状态：接续能力不随分享迁移（与 `.pending/.todo` 同口径）。
+- 分享/导入后的行为（2026-12-08 核验）：历史展示完整（子任务卡片/脚注在 JSONL 里原样保留）；`sub_agent_list` 为空；用旧脚注 ID 接续返回明确错误（“没有可接续的状态……请不传 agent_id 重新派发”），不崩溃；手造包里的 `sidecars/` 条目会被忽略，无法注入状态；新派发 ID 避开已落盘 ID（`used_agent_ids` 含磁盘存量），不会覆盖他人状态。
 - 已知边界：`truncate_rounds_for_reanswer`（`ask_user` 覆盖重答截断）与 `clear_chat_history`（清空历史）当前未联动回滚/清空 `sidecars/sub_agents/`。
 
 ### 16.5 前端（各自独立成卡 + 接续徽标）
