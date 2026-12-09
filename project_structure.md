@@ -340,7 +340,7 @@ agent_tool_sse/
 
 ### 6. 配置模型（`config.py`）
 - `Message`：对话消息（role/content/tool_calls/tool_call_id/reasoning_content/refusal/quotes——quotes 为选中文本引用快照，仅本轮最新 user 消息使用）
-- `ChatLLMRequest`：聊天请求全参（超时/采样参数/工具选择/会话隔离字段）；`tools` 为服务端内部字段；支持 use_backend_history/backend_history_rounds
+- `ChatLLMRequest`：聊天请求全参（超时/采样参数/工具选择/会话隔离字段）；`tools` 为服务端内部字段；支持 use_backend_history（历史轮次窗口已废弃，不限制轮次）
 - `ChatModelSelection`：模型切换请求（provider/model/role/parameter，role ∈ chat_model/compaction_model/title_model/sub_agent_model）
 - `HistoryCompactionConfig`：跨轮保留数、统一压缩触发比例、摘要预算比例（`summary_budget_ratio`）、超大结果拒绝系数与连续拒绝上限
 - `ContextReturnConfig`：思考过程与历史工具结果的最大回传长度（0 不回传 / 负数全部 / 正数截断）

@@ -113,7 +113,7 @@ class ChatLLMRequest(BaseModel):
     temperature: float = 0.7                    # 用于控制生成文本的随机性，默认为 1.0。较高的温度会使生成的文本更加随机，而较低的温度则会使文本更加确定。
     top_p: float = 1.0                          # 用于控制生成文本的多样性，默认为 1.0。这个参数是核采样（nucleus sampling）的一部分，用于过滤掉概率低于阈值的 token。
     stream: bool = False                        # 是否使用流式响应
-    reasoning_effort: str = "medium"            # 思考深度，默认为 medium；GPT-6 Astra 官方档位为 low/medium/high/xhigh/max（max 为最高档，API 无 ultra 档）
+    reasoning_effort: Optional[str] = None     # 思考深度；None 表示不发送（供应商默认）。显式档位如 low/medium/high/xhigh/max；GPT-6 Astra 官方无 ultra 档
     presence_penalty: float = 2.0               # 这个参数用于控制模型对重复内容的惩罚程度，官方推荐非思考模式文本任务使用 2.0
     timeout_connect: int = 300                  # 建立连接超时秒数
     timeout_read: int = 1800                    # 读取响应超时秒数
@@ -138,10 +138,8 @@ class ChatLLMRequest(BaseModel):
     tools: Optional[List[ToolDefinition]] = Field(default=None, exclude=True)  # 服务端内部字段：由后端按 tool_names 生成真实工具定义
     session_id: str = "default"                 # 会话ID，用于隔离不同会话的记忆（工具和文件历史）
     use_backend_history: Optional[bool] = None   # 是否启用后端会话历史拼接（None 表示走服务端默认）
-    backend_history_rounds: Optional[int] = None # 兼容参数；摘要-only 模式不限制已完成历史回传
     target_round: Optional[int] = None          # 编辑重发的目标轮次号（1-based）：本轮回复原地替换历史第 N 轮，None 表示正常追加新轮
     insert_round: Optional[int] = None          # 插入位置：新轮插入历史第 N 轮之后，0 表示首轮之前；请求上下文只保留前 N 轮
-    strict_insert_context: bool = False         # 兼容旧客户端；插入请求按位置截断上下文，摘要快照不会因此失效
     resume: bool = False                      # 暂停/中断后继续：messages 仅含服务端内部 nudge；轮次照常开启但不渲染用户气泡、不计入问题/标题/索引
 
 

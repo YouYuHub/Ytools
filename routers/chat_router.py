@@ -1136,7 +1136,7 @@ async def get_chat_context_token_stats(
     max_rounds: Optional[int] = Query(
         None,
         le=200,
-        description="最近保留轮次，<=0 表示全部；省略时跟随 HISTORY_COMPACT_KEEP_ROUNDS",
+        description="最近保留轮次，<=0 表示全部；省略表示全部",
     ),
     include_tools: bool = Query(False, description="是否额外统计工具定义 token"),
     tool_names: Optional[List[str]] = Query(
@@ -1643,10 +1643,9 @@ def _start_manual_compaction_job(manager, session_id: str, budget_tokens: int,
 
         try:
             cost_task_id = "manual_compaction_" + uuid.uuid4().hex
-            baseline = None
-            if not task_cost_store.has_session(session_id):
-                baseline = task_cost_store.legacy_baseline(await manager.get_file_text(), await manager.get_session_meta())
-            task_cost_store.create_task(cost_task_id, session_id, baseline=baseline, kind="manual_compaction")
+            # 新会话首任务 baseline=None 即零基线；老会话基线已在 legacy_baseline
+            # 删除前一次性回填，此处不再懒加载。
+            task_cost_store.create_task(cost_task_id, session_id, baseline=None, kind="manual_compaction")
             cost_tracker = BudgetTracker(cost_task_id, session_id, lambda: cost_stopped, cost_emit)
             cost_token = COST_CONTEXT.set(cost_tracker)
             await cost_tracker.notify()

@@ -10,9 +10,10 @@
 
 - `text`：抽取正文纯文本，优先正文容器，移除脚本、样式与部分导航噪音。
 - `html`：原始响应文本，适合核对页面实际标签及接口内容。
-- `tag`：简单元素选择器，如 `div`、`div#main`、`div.content.primary`；可用逗号多选，如 `h2,p,div#main`，最多 20 个。结果按页面顺序返回，同一元素只选一次；父子元素同时选中时保留父元素，避免正文重复。按真实 HTML 元素配对，支持同名嵌套、大小写、引号/无引号属性；返回内部纯文本，排除脚本/样式。不是完整 CSS 或 XPath，不执行 JavaScript。
+- `tag`：简单元素选择器，如 `div`、`div#main`、`div.content.primary`；可用逗号多选，如 `h2,p,div#main`，最多 20 个。不支持空格组合/后代选择器（如 `div#content h1`，报错会点明改用逗号分隔）。结果按页面顺序返回，同一元素只选一次；父子元素同时选中时保留父元素，避免正文重复。按真实 HTML 元素配对，支持同名嵌套、大小写、引号/无引号属性；返回内部纯文本，排除脚本/样式。不是完整 CSS 或 XPath，不执行 JavaScript。
 - `regex`：对原始响应文本匹配，保留脚本内容的可检索性；没有匹配时明确提示。每条匹配展示长度按 `max_chars / 4` 计算并限制在 200–2000 字符（默认 2000），最多收集 200 条；单条或总量被截断时明确说明，不能把显示内容当成完整原文。
-- HTTP 4xx/5xx 也返回状态码、错误正文、Content-Type 及 Retry-After/Location（若存在），并注明是错误响应。没有内容的 DNS、连接、超时等传输错误仍报错；中途 `IncompleteRead`、读取超时/断连或响应短于 Content-Length 时保留已收到的内容，并明确标记“部分响应”，零匹配不能说明网页不存在目标。成功和错误响应都受下载/解压上限保护。
+- `headers`（仅 `fetch_url`）：只输出状态行与响应头，不做正文提取；对 HTML/二进制/PDF/错误响应一律可用，是 HEAD 请求的主力模式。`web_open`/`web_click` 不跟进此模式（正文+链接口径）。
+- HTTP 4xx/5xx 也返回状态码、错误正文、Content-Type 及 Retry-After/Location（若存在），并注明是错误响应。没有内容的 DNS、连接、超时等传输错误仍报错；中途 `IncompleteRead`、读取超时/断连或响应短于 Content-Length 时保留已收到的内容，并明确标记“部分响应”，零匹配不能说明网页不存在目标（HEAD 请求按协议无 body，跳过 Content-Length 一致性校验）。成功和错误响应都受下载/解压上限保护。
 - 头部区分声明/推断编码与实际使用编码。max_chars 仍限制输出正文，不是下载大小。
 - 输出显示提取后文本的字符区间 `[offset, end)`。GET/HEAD 内容超长时返回 `next_offset`；保持 URL、模式、pattern/tag 等参数不变并传 `offset=next_offset` 续读。每次仍会重新请求；网页变化会影响位置。POST 等其他方法指定非零 `offset` 会在发送前拒绝，避免重复执行有副作用的请求。regex 的单条匹配/总匹配上限独立生效，offset 不能恢复此前被正则上限舍弃的部分。
 - `text` 提取为空时按归因给出指引：反爬/验证页标 `[blocked]`，JS 应用特征页说明静态抓取不执行 JavaScript，均只推荐本工具集内链路（`mode=html/tag` 核对、更换数据源），不再推荐本服务不存在的浏览器工具。
@@ -36,7 +37,7 @@
 ## web_open / web_click / web_find
 
 - `web_open(url)`：返回标题、静态正文（字符分页，`offset` 续读）、最多 50 个编号链接。支持 `mode=text/html/tag/regex`（默认 `text`，与 `fetch_url` 对齐），链接编号区不受 mode 影响。链接只保留 http(s)、去重、跳过带账号口令与指向本页自身的纯片段链接；编号只对本次返回的页面内容有效。
-- `web_click(url, link_id)`：按 `web_open` 的编号打开目标页，`mode/tag/pattern` 透传给目标页提取。无状态设计：每次重新读取来源页解析编号（MCP 服务按调用拉起子进程，内存状态不可跨调用），页面变动时请重新 `web_open`；目标页默认同样返回编号链接，可连续跟进。
+- `web_click(url, link_id)`：按 `web_open` 的编号打开目标页，`mode/tag/pattern` 透传给目标页提取。编号越界时明确提示“页面当前只有 N 个可跟进链接”（与编号不存在同口径）。无状态设计：每次重新读取来源页解析编号（MCP 服务按调用拉起子进程，内存状态不可跨调用），页面变动时请重新 `web_open`；目标页默认同样返回编号链接，可连续跟进。
 - `web_find(url, query)`：正文内字面查找（忽略大小写），只返回匹配行、每处对应的正文字符 `offset` 与上下文；`offset` 可直接喂给 `web_open` 跳转续读。
 - 三者与 `fetch_url` 共用同一套请求/解压/编码/截断与超时预算实现，不执行 JavaScript。
 
@@ -65,6 +66,10 @@
 
 ## 2026-12-08 网络工具易用性测试改进
 
-依据 `network_tools_test_report.md`（27 用例实测矩阵）修复 Top 问题：Bing 英文检索 0 条（根因为 Bing 间歇性降级页 + 字面过滤过严，现降级页换参重试、过滤改 token 级）、显式引擎失败抛错（改优雅降级 + 引擎健康摘要 + `status` 四码）、0 结果语义混淆（`no_match/blocked/parse_error/network_error`）、错误分类（`[dns/tls/timeout/connection/network]` 码 + `next_action`，保留测试域名直判 DNS）、登录墙（`warning=login_wall` + 重定向对照）、模式回显（全模式首行 `mode=` + 命中量）、浏览器工具误推荐（只推荐工具集内链路）、`web_open`/`web_click` 参数对齐（新增 `mode/tag/pattern`）、二进制分流。未做项：批量 URL（模型可同轮并行调用代替，不值得为此改输出格式）；`web_click` 非法编号的 pydantic 报错来自 MCP 客户端校验，服务端文案已友好，无需改动。
+依据 `network_tools_test_report.md`（27 用例实测矩阵）修复 Top 问题：Bing 英文检索 0 条（根因为 Bing 间歇性降级页 + 字面过滤过严，现降级页换参重试、过滤改 token 级）、显式引擎失败抛错（改优雅降级 + 引擎健康摘要 + `status` 四码）、0 结果语义混淆（`no_match/blocked/parse_error/network_error`）、错误分类（`[dns/tls/timeout/connection/network]` 码 + `next_action`，保留测试域名直判 DNS）、登录墙（`warning=login_wall` + 重定向对照）、模式回显（全模式首行 `mode=` + 命中量）、浏览器工具误推荐（只推荐工具集内链路）、`web_open`/`web_click` 参数对齐（新增 `mode/tag/pattern`）、二进制分流。未做项：批量 URL（模型可同轮并行调用代替，不值得为此改输出格式）。
+
+## 2026-12-08 第二轮复测改进
+
+依据 `network_tools_test_report_v2.md`（25 用例对照复测）修复剩余 4 项：HEAD 误判部分响应（跳过 Content-Length 校验；HEAD+text 不再套用 JS/登录猜测；新增 `fetch_url` 专用的 `mode=headers` 只输出状态与响应头）、超时标签缺失（统一 `[timeout]` + `next_action`）、`web_click` 越界裸 pydantic 报错（此前误判为 MCP 客户端校验，实为服务端 schema `le=50`，现移除 schema 上限、越界与不存在统一为“链接编号 N 不存在；页面当前只有 M 个”）、tag 后代选择器报错点明限制。另加长查询泛化诊断提示（强相关占比 <30% 且查询 ≥6 词时建议精简，未做自动精简重试：重试翻倍成本且结果与原查询脱钩，服务端无分词、启发式不可靠；沿用“可诊断不代劳”口径）。
 
 执行：`python -m pytest test/test_web_tools_web.py test/test_web_tools_http_limits.py test/test_web_tools_navigation.py test/test_web_tools_usability.py -q`。

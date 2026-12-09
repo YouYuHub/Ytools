@@ -170,7 +170,7 @@
                 continue;
             try {
                 const cached = rawGet(key);
-                const legacy = decode(key, cached == null && field === "theme" ? rawGet("theme-preference") : cached);
+                const legacy = decode(key, cached);
                 if (legacy)
                     pending[field] = { value: legacy.value, seed: true };
             }

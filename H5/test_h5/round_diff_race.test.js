@@ -129,3 +129,39 @@ test('fileRoundDiff 同步抛错：显错且守卫释放，重试可恢复', asy
   assert.ok(!h.bodyOf(b).querySelector('.round-diff-state'), '重试后不应再是占位态');
   assert.match(h.bodyOf(b).textContent, /files=1/, '重试后应渲染出内容');
 });
+
+test('同轮重复块：响应渲染到展开的块，不卡在用户眼前的块上', async () => {
+  const h = harness();
+  await h.tick(); await h.tick();
+  let resolveFetch;
+  h.setDiffImpl(() => new Promise((res) => { resolveFetch = res; }));
+  const live = h.block();
+  h.expand(live);
+  await h.tick();
+  assert.match(h.bodyOf(live).textContent, /加载中/, '先显示加载中');
+  // 模拟窗口恢复造成的同轮重复块：折叠的替身排在文档序首位（clone 无需监听器，只做 findBlock 诱饵）
+  const decoy = live.cloneNode(true);
+  live.parentNode.insertBefore(decoy, live);
+  decoy.open = false;
+  resolveFetch({ round: 1, stats: { files: 1, added: 2, removed: 1 },
+    files: [{ key: 'k1', display_path: 'a.py', action: 'update', from_v: 0, diff: 'd', lines_added: 1, lines_removed: 1 }] });
+  await h.tick(); await h.tick();
+  assert.ok(!h.bodyOf(live).querySelector('.round-diff-state'), '展开的块不应卡加载中');
+  assert.match(h.bodyOf(live).textContent, /files=1/, '展开的块应渲染出内容');
+});
+
+test('同轮重复块：请求失败时展开的块显错而不是静默卡住', async () => {
+  const h = harness();
+  await h.tick(); await h.tick();
+  h.setDiffImpl(() => Promise.reject(new Error('net down')));
+  const live = h.block();
+  h.expand(live);
+  await h.tick();
+  const decoy = live.cloneNode(true);
+  live.parentNode.insertBefore(decoy, live);
+  decoy.open = false;
+  await h.tick(); await h.tick(); await h.tick();
+  const retry = h.bodyOf(live).querySelector('.round-diff-retry');
+  assert.ok(retry, '展开的块应显错并给出重试按钮');
+  assert.match(h.bodyOf(live).textContent, /net down/, '应显示错误原因');
+});

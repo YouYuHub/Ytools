@@ -294,5 +294,65 @@ class BinarySplitTests(unittest.TestCase):
         self.assertTrue(s._is_binary_response("video/mp4"))
 
 
+class HeadersModeTests(unittest.TestCase):
+    def _head_resp(self):
+        return s._HttpResult("https://x.test/", 200, "text/html", b"",
+                             {"Content-Type": "text/html", "Content-Length": "1256"})
+
+    def test_headers_mode_dumps_response_headers(self):
+        with patch.object(s, "_http_request", return_value=self._head_resp()):
+            result = s._fetch_url_impl("https://x.test/", "headers", "", "", 8000, 5, "", "HEAD", "", None)
+        self.assertIn("mode=headers", result)
+        self.assertIn("Content-Length: 1256", result)
+        self.assertNotIn("部分响应", result)
+
+    def test_head_text_mode_points_to_headers(self):
+        with patch.object(s, "_http_request", return_value=self._head_resp()):
+            result = s._fetch_url_impl("https://x.test/", "text", "", "", 8000, 5, "", "HEAD", "", None)
+        self.assertNotIn("部分响应", result)
+        self.assertIn("mode=headers", result)
+
+    def test_web_open_rejects_headers_mode(self):
+        # headers 只属于 fetch_url：open/click 是正文+链接口径，不跟进
+        with self.assertRaisesRegex(ValueError, "mode 仅支持"):
+            s._web_open_impl("https://test.example/", mode="headers")
+
+    def test_tag_descendant_error_names_the_limitation(self):
+        with patch.object(s, "_http_request", return_value=_resp(PAGE)):
+            with self.assertRaisesRegex(ValueError, "后代选择器"):
+                s._fetch_url_impl("https://x.test/", "tag", "", "div#content h1", 8000, 5, "", "GET", "", None)
+
+
+class LongQueryHintTests(unittest.TestCase):
+    def test_term_count_mixed_query(self):
+        query = "Python 协程 asyncio TaskGroup 用法与 gather 的差别详解"
+        self.assertGreaterEqual(s._query_term_count(query), 6)
+        self.assertEqual(s._query_term_count("asyncio taskgroup"), 2)
+
+    def test_hint_triggers_on_low_strong_ratio(self):
+        query = "Python 协程 asyncio TaskGroup 用法与 gather 的差别详解"
+        hint = s._long_query_hint(query, 2, 10)
+        self.assertIn("2/10", hint)
+        self.assertIn("精简", hint)
+
+    def test_hint_silent_for_short_or_good_queries(self):
+        self.assertEqual(s._long_query_hint("asyncio taskgroup", 0, 3), "")
+        query = "Python 协程 asyncio TaskGroup 用法与 gather 的差别详解"
+        self.assertEqual(s._long_query_hint(query, 8, 10), "")
+
+    def test_hint_appears_in_search_output(self):
+        query = "Python 协程 asyncio TaskGroup 用法与 gather 的差别详解"
+        items = [("t%d" % i, "https://e%d.test/" % i, "s%d" % i) for i in range(10)]
+        grades = [2, 2, 1, 1, 1, 1, 1, 1, 1, 1]
+
+        def fake_grade(item, _q):
+            return grades[items.index(item)]
+
+        with patch.object(s, "_fetch_bing_results", return_value=(items, True)), \
+                patch.object(s, "_relevance_grade", side_effect=fake_grade):
+            result = s._web_search_impl(query, 8, "bing")
+        self.assertIn("疑似搜索引擎拆词泛化", result)
+
+
 if __name__ == "__main__":
     unittest.main()

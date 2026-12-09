@@ -24,7 +24,7 @@ function setup(overrides) {
     },
     App: {
       toast: (text) => calls.toasts.push(text),
-      attachStreamSession: async (sid) => { calls.attach.push(sid); },
+      attachStreamSession: async (sid, opts) => { calls.attach.push([sid, opts]); },
     },
   };
   vm.createContext(context);
@@ -66,9 +66,17 @@ test('后端空闲/不可达时不重连', async () => {
 test('后端仍在跑时自动附接并提示', async () => {
   const h = setup();
   assert.equal(await h.context.reattachIfTaskRunning('s', {}, false, true), true);
-  assert.deepEqual(h.calls.attach, ['s']);
+  assert.deepEqual(h.calls.attach.map((c) => c[0]), ['s']);
   assert.equal(h.calls.toasts.length, 1);
   assert.match(h.calls.toasts[0], /自动重连/);
+});
+
+test('重连时透传旧提问气泡供附接收养', async () => {
+  const h = setup();
+  const userNode = { fake: 'bubble' };
+  assert.equal(await h.context.reattachIfTaskRunning('s', { userNode }, false, true), true);
+  assert.equal(h.calls.attach.length, 1);
+  assert.equal(h.calls.attach[0][1].adoptUserNode, userNode);
 });
 
 test('查询期间已有新流则放弃重连（防双流）', async () => {

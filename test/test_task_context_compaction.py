@@ -68,7 +68,6 @@ class TaskContextCompactionTests(unittest.IsolatedAsyncioTestCase):
                 memory,
                 self.stream,
                 threshold=100_000,
-                backend_history_rounds=20,
                 runtime_sys_text=self.runtime_sys_text,
                 file_block_text=self.file_block,
                 event_emitter=None,
@@ -94,7 +93,6 @@ class TaskContextCompactionTests(unittest.IsolatedAsyncioTestCase):
                 memory,
                 self.stream,
                 threshold=1500,
-                backend_history_rounds=20,
                 runtime_sys_text=self.runtime_sys_text,
                 file_block_text=self.file_block,
                 event_emitter=None,
@@ -136,17 +134,16 @@ class TaskContextCompactionTests(unittest.IsolatedAsyncioTestCase):
                 memory,
                 self.stream,
                 threshold=1000,
-                backend_history_rounds=7,
                 runtime_sys_text=self.runtime_sys_text,
                 file_block_text=self.file_block,
                 event_emitter=None,
             )
         self.assertGreaterEqual(chat_factory.estimate_request_context_tokens(messages, None), 0)
-        # 轮次窗口已废弃：即使调用方传了 backend_history_rounds，重建时也不再截断
+        # 历史轮次窗口已废弃：重建上下文时不限制轮次（max_rounds=0）
         self.assertEqual(memory.calls[0]["max_rounds"], 0)
 
     async def test_unlimited_rounds_passed_through_to_context_rebuild(self):
-        """backend_history_rounds<=0 同样重建为不限制轮次（max_rounds=0）。"""
+        """重建上下文时不限制轮次（max_rounds=0）。"""
         messages = _build_messages()
         memory = _MemoryStub([])
 
@@ -160,7 +157,6 @@ class TaskContextCompactionTests(unittest.IsolatedAsyncioTestCase):
                 memory,
                 self.stream,
                 threshold=1000,
-                backend_history_rounds=0,
                 runtime_sys_text=self.runtime_sys_text,
                 file_block_text=self.file_block,
                 event_emitter=None,

@@ -120,7 +120,7 @@ test('项目配置优先于旧浏览器缓存，清除缓存后仍能从后端�
   fresh.button.click(); assert.equal(fresh.instances[0].lang, 'en-US');
 });
 
-test('未配置的后端有条件迁移旧偏好，已迁移的缓存不再次写入', async () => {
+test('未持久化的后端配置直接采纳，不再回写浏览器旧缓存', async () => {
   const writes = [];
   const api = {
     async getSpeechInputConfig() { return { language: 'zh-CN', persisted: false }; },
@@ -130,23 +130,9 @@ test('未配置的后端有条件迁移旧偏好，已迁移的缓存不再次�
   };
   const x = setup('', { api, language: 'ja-JP' });
   await x.context.App.loadSpeechInputSettings();
-  assert.deepEqual(writes, [['ja-JP', true]]);
-  const reopened = setup('', { api, store: x.store });
-  await reopened.context.App.loadSpeechInputSettings();
-  assert.equal(writes.length, 1); assert.equal(reopened.languageSelect.value, 'zh-CN');
-  assert.equal(reopened.instances.length, 0);
-});
-
-test('迁移期间其他浏览器已保存时采纳服务端返回的值', async () => {
-  const x = setup('', { language: 'fr-FR', api: {
-    async getSpeechInputConfig() { return { language: 'zh-CN', persisted: false }; },
-    async updateSpeechInputConfig(language, onlyIfUnset) {
-      assert.equal(onlyIfUnset, true); return { language: 'de-DE', persisted: true, updated: false };
-    },
-  } });
-  await x.context.App.loadSpeechInputSettings();
-  assert.equal(x.languageSelect.value, 'de-DE');
-  assert.equal(x.store.get(SpeechLanguage.STORAGE_KEY), 'de-DE');
+  assert.deepEqual(writes, []);
+  assert.equal(x.languageSelect.value, 'zh-CN');
+  assert.equal(x.store.get(SpeechLanguage.STORAGE_KEY), 'zh-CN');
 });
 
 test('迟到的初始化读取不覆盖新选择，保存过程禁止重叠写入', async () => {

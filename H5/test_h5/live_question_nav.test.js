@@ -15,6 +15,7 @@ class Node {
     return match ? this.querySelectorAll('.msg-user').find(n => n.dataset.round === match[1]) || null : null;
   }
   querySelectorAll(selector) { return this.children.flatMap(n => [...(n.cls === selector.slice(1) ? [n] : []), ...n.querySelectorAll(selector)]); }
+  contains(n) { return n === this || this.children.some(c => c.contains(n)); }
   addEventListener() {}
   set innerHTML(value) { this.children = []; }
 }
@@ -56,7 +57,7 @@ for (const reused of [false, true]) test(`附接进行中的第三轮提问立�
   vm.runInContext(messages.slice(navStart, navEnd), context);
   context.App.rebuildQnav = context.rebuildQnav;
   context.rebuildQnav();
-  const start = chatSource.indexOf('  async function attachStreamSession(');
+  const start = chatSource.indexOf('  function pickAttachUserNode(');
   const end = chatSource.indexOf('  /** 打开会话后', start);
   // 附接收尾调用同文件的流中断确认与错误文案助手，一并载入。
   const helperStart = chatSource.indexOf('  // 流错误的展示文案');

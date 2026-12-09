@@ -163,7 +163,9 @@
     if (state.streaming && state.streamingSession === streamSessionId) return false; // 期间已有新流
     App.toast("连接中断，后台任务仍在运行，已自动重连");
     try {
-      const pending = App.attachStreamSession(streamSessionId);
+      // 透传旧提问气泡：附接 marker 到达时按对象身份收养（round_started 到达
+      // 前就断线时旧气泡尚未打标，轮次查找命中不了，不透传就会新建出第二条）。
+      const pending = App.attachStreamSession(streamSessionId, { adoptUserNode: activeStream.userNode });
       // 附接独立跑完全程（不 await：收尾剩余工作不等它）；单测桩可能返回非 Promise
       if (pending && typeof pending.catch === 'function') pending.catch(function () { /* 附接流自带收尾 */ });
     } catch (_) { return false; }
@@ -197,7 +199,7 @@
   /**
    * 发送一条用户消息并开启新一轮回复。
    * @param {object} [direct] 直接载荷（引导/队列 flush/编辑重发调用）：
-   *   { text, media, docs, quotes, targetRound?, insertAfterRound?, strictInsertContext? } —— 编辑态
+   *   { text, media, docs, quotes, targetRound?, insertAfterRound? } —— 编辑态
    *   media/docs 为待上传附件快照；缺省时从输入框读取文本、媒体和引用。
    */
   async function send(direct?: any) {
@@ -281,7 +283,6 @@
         quotes: pendingQuotes,
         targetRound: direct && direct.targetRound,
         insertAfterRound: direct && direct.insertAfterRound,
-        strictInsertContext: direct && direct.strictInsertContext,
         sessionId: streamSessionId,
       };
       // 引导重试放回引导槽（标签不变）；槽被占则按时间顺序合并（重试的旧内容在前）。
@@ -565,6 +566,9 @@
       // 屏幕重编后同步 records 后续轮次号（与 DOM 一致），否则窗口重建/
       // 翻页按旧轮次号错位。
       if (App.renumberRecordsAfter) App.renumberRecordsAfter(direct.insertAfterRound);
+      // 轮次汇总 diff 同步重置：块闭包轮号/缓存键都是旧编号，不重置的话展开
+      // 重编后的块会请求旧轮号（末轮每次插入都被平移，受影响最明显）。
+      if (App.roundDiff && App.roundDiff.resetForRenumber) App.roundDiff.resetForRenumber(direct.insertAfterRound);
     } else {
       chatInner.appendChild(userNode);
       chatInner.appendChild(msg);
@@ -626,7 +630,6 @@
       payload.target_round = direct.targetRound;
     } else if (direct && direct.insertAfterRound != null) {
       payload.insert_round = direct.insertAfterRound;
-      if (direct.strictInsertContext) payload.strict_insert_context = true;
     }
     // 内置工具（todo_write/ask_user）并入 selectedTools，与 MCP 工具一起随 tool_names 上送，
     // 后端按名称识别注入；未选择任何工具时不携带该字段，由后端回退会话/全局默认选择
@@ -993,7 +996,50 @@
    * 刷新/重新打开会话时若后端仍在为同一会话生成，则附接该后台流：
    * 收到 replay 标记后补建“当前轮提问”气泡，再回放当前轮事件并持续推流。
    */
-  async function attachStreamSession(sessionId: any) {
+  /**
+   * 附接 marker 到达时挑选本轮提问气泡：命中则复用，未命中才新建。
+   * 顺序：轮次精确匹配 →（无轮次号时）文本全等 → 重连透传旧气泡（对象身份）
+   * → 唯一游离直播气泡。纯函数（仅读 inner/active），供单测切片加载。
+   */
+  function pickAttachUserNode(inner: any, active: any): any {
+    if (!inner || !active) return null;
+    let existing: any = null;
+    if (active.round != null) {
+      existing = inner.querySelector(
+        '.msg-user[data-round="' + active.round + '"]'
+      );
+    } else {
+      const wanted = String(active.userText || "").trim();
+      existing = Array.from(inner.querySelectorAll(".msg-user"))
+        .find(function(node: any) {
+          const bubble = node.querySelector(".msg-bubble");
+          return Boolean(bubble) && bubble.textContent.trim() === wanted;
+        }) || null;
+    }
+    // 兜底 1：重连透传的旧气泡（对象身份）：轮次查找未命中（旧气泡在
+    // round_started 到达前断线、尚未打标）时直接收养，不新建。只收养
+    // 未打标的（已打标异轮说明身份存疑，宁可走新建也不认领错轮）；
+    // 连在别处的不收（防从弹窗等其它容器里偷节点）。
+    const adopted = active.pendingAdoptUserNode;
+    if (!existing && adopted && adopted.nodeType === 1 && !adopted.dataset.round
+      && (!adopted.isConnected || (inner.contains && inner.contains(adopted)))) {
+      existing = adopted;
+    }
+    // 兜底 2：唯一游离直播气泡（顶层直接子节点、无轮次标、非历史节点）：
+    // 多模态文本比对失效等其它致盲路径下仍能命中。只收养顶层节点
+    // （轮内引导气泡嵌在回复容器里，不会被误收）；多于一个时放弃
+    // （宁可重复也不认领错轮——重复自愈，错轮污染编辑/删除）。
+    if (!existing) {
+      const orphans = Array.from(inner.children).filter(function (n: any) {
+        return n.nodeType === 1 && n.classList && n.classList.contains("msg-user")
+          && !n.dataset.round && n.dataset.historyIndex == null;
+      });
+      if (orphans.length === 1) existing = orphans[0];
+    }
+    return existing;
+  }
+
+  async function attachStreamSession(sessionId: any, opts?: any) {
     if (!sessionId) return;
     if (state.sessionId !== sessionId) return;
     if (state.streaming && state.streamingSession === sessionId) return;
@@ -1021,6 +1067,9 @@
       messageNode: msg,
       completed: false,
       usage: null,
+      // 重连透传的旧提问气泡（对象身份）：marker 复用查找未命中时收养它，
+      // 避免 round_started 到达前断线导致旧气泡无标、新建出第二条。
+      pendingAdoptUserNode: opts && opts.adoptUserNode ? opts.adoptUserNode : null,
     };
     state.activeStream = activeStream;
     if (App.taskStatus) activeStream.taskHandle = App.taskStatus.begin(sessionId);
@@ -1102,27 +1151,24 @@
             if (data.round_usage_total) pipe.setRoundUsageBaseline(data.round_usage_total);
             if (data.model) pipe.setRoundModel(data.model);
             if (activeStream.userText || parts) {
+              // 会话守卫：marker 到达前用户已切走时不向当前（他人）会话画气泡
+              // （正常切走会 detach 中止，此处为纯防御）。
+              if (state.sessionId !== sessionId) return;
               // 历史文件已落盘时可能已经渲染过本轮提问（生成中刷新，提问事件
               // 已随检查点/收尾写入）：优先按轮次精确匹配并复用该节点补挂
               // 编辑入口。轮次号有效但未命中 = 本轮尚未落盘（生成中），直接
               // 新建气泡——不回退文本匹配，否则会误复用历史中同文本的旧提问
               // 节点（后续编辑/删除定位错轮）。仅无轮次号（旧后端）时回退
               // 文本全等比较（两侧 trim，与历史回放同口径）
-              let existing: any = null;
-              if (activeStream.round != null) {
-                existing = chatInner.querySelector(
-                  '.msg-user[data-round="' + activeStream.round + '"]'
-                );
-              } else {
-                const wanted = String(activeStream.userText || "").trim();
-                existing = Array.from(chatInner.querySelectorAll(".msg-user"))
-                  .find(function(node: any) {
-                    const bubble = node.querySelector(".msg-bubble");
-                    return Boolean(bubble) && bubble.textContent.trim() === wanted;
-                  }) || null;
-              }
+              const existing: any = pickAttachUserNode(chatInner, activeStream);
+              activeStream.pendingAdoptUserNode = null; // 透传只消费一次
               if (existing) {
                 activeStream.userNode = existing;
+                // 游离旧气泡（DOM 重建时被摘除）挂回提问位置：回答容器 msg 已先
+                // 入列，插到它之前；msg 若也不在当前聊天区则放弃挂载（等重载）。
+                if (!chatInner.contains(existing) && chatInner.contains(msg)) {
+                  chatInner.insertBefore(existing, msg);
+                }
                 // marker 缺 round_started_at 时的兜底：按轮次精确复用的历史
                 // 气泡带原始发送时间，回填为本轮起点（否则计时从附接时刻重计）
                 if (activeStream.round != null && App.backfillRoundStartFromUserNode) {
@@ -1375,7 +1421,6 @@
       App.send({
         text: plan.text, media: plan.media, docs: plan.docs || [],
         quotes: plan.quotes || [], insertAfterRound: plan.round - 1,
-        strictInsertContext: true,
       });
       return;
     }

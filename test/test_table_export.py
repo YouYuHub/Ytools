@@ -98,7 +98,20 @@ class TestBuildXlsx:
 
     def test_col_limit_raises(self):
         with pytest.raises(ValueError):
-            build_xlsx_bytes([[""] * 257])
+            build_xlsx_bytes([[""] * 16385])
+
+    def test_wide_table_within_spec_limit_accepted(self):
+        # 列上限取 xlsx 规范最大值 16384：旧 256 上限会误拒合法宽表
+        data, rc, cc = build_xlsx_bytes([["c%d" % i for i in range(300)]])
+        assert (rc, cc) == (1, 300)
+        assert zipfile.ZipFile(io.BytesIO(data)).testzip() is None
+
+    def test_shared_strings_count_semantics(self):
+        # OOXML：count=字符串引用总数（含重复），uniqueCount=去重数
+        data, _, _ = build_xlsx_bytes([["dup", "dup"], ["dup", "other"]])
+        ss = zipfile.ZipFile(io.BytesIO(data)).read("xl/sharedStrings.xml").decode("utf-8")
+        assert 'count="4"' in ss
+        assert 'uniqueCount="2"' in ss
 
     def test_newline_escaped_in_shared_strings(self):
         data, _, _ = build_xlsx_bytes([["a\nb"]])

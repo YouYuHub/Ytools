@@ -635,7 +635,6 @@ async def _compact_task_context_if_needed(
     stream: Any,
     *,
     threshold: int,
-    backend_history_rounds: int,
     runtime_sys_text: str,
     file_block_text: str,
     event_emitter: Any,
@@ -1252,11 +1251,9 @@ async def _run_chat_generation(
     try:
         from memory import task_cost_store
         from .agent_runtime.task_costs import BudgetTracker
-        baseline = None
-        if not task_cost_store.has_session(session_id):
-            baseline = task_cost_store.legacy_baseline(
-                await session_chat_memory.get_file_text(), await session_chat_memory.get_session_meta())
-        task_cost_store.create_task(permission_runtime.id, session_id, baseline=baseline, round_no=current_round_number)
+        # 新会话首任务 baseline=None 即零基线；预算库建库前的老会话基线已在
+        # legacy_baseline 删除前一次性回填，此处不再懒加载。
+        task_cost_store.create_task(permission_runtime.id, session_id, baseline=None, round_no=current_round_number)
         async def cost_emit(event):
             await _stream_emit(stream, "data: " + json.dumps(event, ensure_ascii=False) + "\n\n")
         permission_runtime.costs = BudgetTracker(permission_runtime.id, session_id, stop_checker, cost_emit, permission_runtime)
@@ -1299,9 +1296,7 @@ async def _run_chat_generation(
             getattr(tool_request, "use_backend_history", None),
             parse_bool_like(load_var("USE_BACKEND_HISTORY", "true"), True)
         )
-        # 历史轮次窗口（HISTORY_COMPACT_KEEP_ROUNDS / BACKEND_HISTORY_ROUNDS）已废弃：
         # 历史规模由压缩阈值与历史压缩目标控制，未压缩轮次全部回传、不按轮数截断。
-        backend_history_rounds = 0
         history_compaction_settings = load_context_compaction_settings()
         frontend_history_provided = frontend_provides_full_history(incoming_messages)
         if frontend_history_provided:
@@ -1460,7 +1455,7 @@ async def _run_chat_generation(
                 await _stream_emit(stream, _sse_error_payload(detail))
                 return
             backend_messages = await session_chat_memory.get_context_messages(
-                max_rounds=backend_history_rounds,
+                max_rounds=0,  # 0 = 不限制轮次（历史轮次窗口已废弃）
                 # 续跑：被续轮次的用户媒体保留完整部件（发送前解析），等价于未停止
                 retain_stopped_round_media=bool(getattr(tool_request, "resume", False)),
             )
@@ -1637,7 +1632,7 @@ async def _run_chat_generation(
                     question_budgets = (10_000, 5_000, 2_000, 1_000, 256)
                     for question_budget in question_budgets:
                         candidate_backend = await session_chat_memory.get_context_messages(
-                            max_rounds=backend_history_rounds,
+                            max_rounds=0,  # 0 = 不限制轮次（历史轮次窗口已废弃）
                             recent_questions_token_budget=question_budget,
                             retain_stopped_round_media=bool(getattr(tool_request, "resume", False)),
                         )
@@ -3077,7 +3072,6 @@ async def _run_chat_generation(
                         session_chat_memory,
                         stream,
                         threshold=context_compaction_threshold,
-                        backend_history_rounds=backend_history_rounds,
                         runtime_sys_text=runtime_sys_text,
                         file_block_text=active_file_block,
                         event_emitter=lambda payload: _emit_compaction_event(stream, session_chat_memory, payload),

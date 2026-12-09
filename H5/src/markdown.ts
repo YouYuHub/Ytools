@@ -807,8 +807,8 @@
       .replace(/&lt;br\s*\/?&gt;/gi, "<br>")
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
       .replace(/__([^_]+)__/g, "<strong>$1</strong>")
-      .replace(/(^|[^*])\*([^\n]+)\*/g, "$1<em>$2</em>")
-      .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+      .replace(/(^|[^*])\*([^*]+)\*/g, "$1<em>$2</em>")
+      .replace(/\[([^\]]+)\]\((https?:(?:[^()\s]+|\([^()]*\))+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
     return out.replace(new RegExp(PH_OPEN + "(\\d+)" + PH_CLOSE, "g"), function (_: any, idx: any) {
       // 表格内行内代码的竖线以 \| 转义书写，渲染时还原为 |
       return "<code>" + codes[Number(idx)].replace(/\\\|/g, "|") + "</code>";

@@ -5408,6 +5408,32 @@ def _execute_command_impl(command, shell, work_dir, timeout, background, max_out
 
 
 
+def _normalize_stdin_line_ending(chars, key_name, tty, eof_will_close):
+    """write_stdin 回车归一化：只修“必然不提交”的尾部换行，其余原样。
+
+    - key=enter 自带提交：剥掉 chars 尾部冗余换行，避免双提交/不确定组合；
+    - tty + 尾部孤 \\n（无 \\r）：转为单个 \\r 提交（tty 下 \\n 永不提交）；
+    - 管道 + 尾部孤 \\r：不改动（保留 \\r 用法），仅提示加 \\n 或 key=enter；
+    - 其余（无尾部换行、\\r\\n、eof 关闭）一律不动。
+    返回 (chars, tip)：tip 为空表示无事发生。
+    """
+    if not chars:
+        return chars, ''
+    if key_name == 'enter':
+        stripped = chars.rstrip('\r\n')
+        if stripped != chars:
+            return stripped, 'chars 尾部换行已剥离（key=enter 自带提交）'
+        return chars, ''
+    if tty:
+        body = chars.rstrip('\n')
+        if body != chars and not body.endswith('\r'):
+            return body + '\r', '结尾换行已按 tty 模式转为 \\r 提交'
+        return chars, ''
+    if chars.endswith('\r') and not eof_will_close:
+        return chars, '管道模式 \\r 不提交行；在末尾加 \\n 或用 key=enter 提交'
+    return chars, ''
+
+
 def execute_write_stdin(args):
     from .command_input import send, MAX_INPUT_BYTES, key_to_chars
     allowed = {'job_id', 'chars', 'key', 'eof', 'cursor', 'wait_seconds', 'request_id'}
@@ -5415,10 +5441,28 @@ def execute_write_stdin(args):
         raise ValueError('write_stdin 只接受 job_id、chars、key、eof、cursor、wait_seconds、request_id')
     chars = string_arg(args, 'chars', max_length=16384)
     key = string_arg(args, 'key', max_length=32)
-    if key:
+    key_name = key.strip().lower()
+    input_tip = ''
+    if key or chars:
+        # 归一化需要 tty 归属：key 路径沿用原有读取（报错口径不变）；
+        # 纯 chars 路径读取失败则跳过归一化，交由下游校验报错。
         from . import command_jobs
-        _, meta = command_jobs.read_job(str(args.get('job_id') or '').strip(), str(args.get('_session_id') or ''))
-        chars = chars + key_to_chars(key, bool(meta.get('tty')))
+        try:
+            _, meta = command_jobs.read_job(str(args.get('job_id') or '').strip(), str(args.get('_session_id') or ''))
+        except (ValueError, OSError):
+            if key:
+                raise
+            meta = None
+        if meta is not None:
+            chars, input_tip = _normalize_stdin_line_ending(
+                chars, key_name, bool(meta.get('tty')), args.get('eof') is True)
+            tty = bool(meta.get('tty'))
+        else:
+            tty = False
+    else:
+        tty = False
+    if key:
+        chars = chars + key_to_chars(key, tty)
     if len(chars.encode('utf-8')) > MAX_INPUT_BYTES:
         raise ValueError('chars 超出 64KiB')
     request_id = string_arg(args, 'request_id', max_length=128)
@@ -5433,10 +5477,16 @@ def execute_write_stdin(args):
     limit = max(512, min(12000, int(args.get('_max_chars') or 12000)))
     if automatic:
         from .command_reads import read
-        return read(job_id, session_id, agent, cursor=cursor, wait_seconds=wait, max_chars=limit,
+        result = read(job_id, session_id, agent, cursor=cursor, wait_seconds=wait, max_chars=limit,
                     send=(lambda position, seconds, codec: send(job_id, session_id, chars, eof, request_id,
                           position, seconds, agent, limit, codec)) if chars or eof or request_id else None)
-    return send(job_id, session_id, chars, eof, request_id, cursor or '', wait, agent, limit)
+        if input_tip and isinstance(result, dict):
+            result['input_tip'] = input_tip
+        return result
+    result = send(job_id, session_id, chars, eof, request_id, cursor or '', wait, agent, limit)
+    if input_tip:
+        result['input_tip'] = input_tip
+    return result
 
 
 def execute_run_command(tool_args: dict[str, Any]) -> str | dict[str, Any]:

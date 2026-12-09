@@ -352,7 +352,6 @@
                     quotes: row.message.quotes || [],
                     targetRound: row.message.targetRound,
                     insertAfterRound: row.message.insertAfterRound,
-                    strictInsertContext: row.message.strictInsertContext,
                     _originKind: row.kind,
                 });
             });
@@ -918,19 +917,12 @@
     const speechLanguageSelect = document.getElementById("speechLanguage");
     const voiceLanguageBadge = document.getElementById("voiceLanguageBadge");
     const speechLanguageStatus = document.getElementById("speechLanguageStatus");
-    const speechMigrationKey = speechLanguages.STORAGE_KEY + "-migrated";
     let speechDeferredLanguage = null;
     let speechConfigVersion = 0;
     let speechConfigSaving = false;
-    let speechMigrationDone = false;
-    let speechLegacyLanguage = null;
     let speechLanguage = speechLanguages.DEFAULT_LANGUAGE;
     try {
         speechLanguage = speechLanguages.read(window.localStorage);
-        const legacy = window.localStorage.getItem(speechLanguages.STORAGE_KEY);
-        if (legacy && speechLanguages.get(legacy).code === legacy)
-            speechLegacyLanguage = legacy;
-        speechMigrationDone = window.localStorage.getItem(speechMigrationKey) === "1";
     }
     catch (_) { /* 缓存被禁用时使用默认，再从后端同步 */ }
     function normalizeSpeechText(text) {
@@ -965,13 +957,6 @@
             return false;
         }
     }
-    function markSpeechMigrated() {
-        speechMigrationDone = true;
-        try {
-            window.localStorage.setItem(speechMigrationKey, "1");
-        }
-        catch (_) { /* 缓存可选 */ }
-    }
     async function speechConfigRequest(method, ...args) {
         const controller = new AbortController();
         const timer = setTimeout(function () { controller.abort(); }, 8000);
@@ -996,8 +981,6 @@
             speechDeferredLanguage = null;
         }
         cacheSpeechLanguage(data.language);
-        if (data.persisted)
-            markSpeechMigrated();
         syncSpeechLanguageUI();
     }
     async function loadSpeechInputSettings() {
@@ -1010,15 +993,9 @@
         const version = ++speechConfigVersion;
         setSpeechConfigStatus(window.YtoolsAuth ? "正在同步账号语音设置…" : "正在同步项目默认语种…");
         try {
-            let data = await speechConfigRequest("getSpeechInputConfig");
+            const data = await speechConfigRequest("getSpeechInputConfig");
             if (version !== speechConfigVersion)
                 return;
-            // 旧浏览器只可填补未配置的后端，不能覆盖其他浏览器已经保存的值。
-            if (!data.persisted && !speechMigrationDone && speechLegacyLanguage) {
-                data = await speechConfigRequest("updateSpeechInputConfig", speechLegacyLanguage, true);
-                if (version !== speechConfigVersion)
-                    return;
-            }
             adoptSpeechConfig(data);
             setSpeechConfigStatus(data.source === "account" ? "已同步账号语音设置，登录其他设备后也会恢复" : speechDeferredLanguage
                 ? "已同步项目默认；当前听写保持原语种，下次启动生效"

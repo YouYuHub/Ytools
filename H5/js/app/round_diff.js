@@ -27,6 +27,9 @@ window.App = window.App || {};
     let loadInflight = {};
     // 守卫启动时间戳：fetch 自带 30s 超时仍被卡住时（同步抛错/未知 hung），35s 后强制释放。
     let loadStartedAt = {};
+    // 缓存世代：插入重编使旧轮号整体失效，旧世代的飞行响应直接丢弃
+    // （否则会按过期轮号落缓存/渲染到错轮）。
+    let cacheEpoch = 0;
     // 展开态记忆（窗口重建恢复，上限 500 条，与压缩块选择同口径）
     const openChoices = new Map();
     // 已确认（保留/撤销）持久化：localStorage 按会话+轮次记录，避免刷新重建后
@@ -201,6 +204,75 @@ window.App = window.App || {};
         catch (_) { /* 忽略 */ }
         updateButtons();
         refreshTouched(true);
+    }
+    /**
+     * 插入重编后的轮号重置（回答轮插入时调用）：插入点之后所有轮次整体 +1，
+     * 旧轮号键全部失效。块的 data-round 已由插入手术同步重编，但块闭包轮号、
+     * 缓存/守卫键还是旧的——不重置的话，展开重编后的块会请求旧轮号，结果渲染
+     * 到错轮或无处可去（末轮每次插入都被平移，受影响最明显）。
+     * 处理：世代 +1（飞行中的旧响应直接丢弃）→ 清缓存/守卫/触碰 →
+     * 确认态与展开记忆随轮平移（不丢失）→ 移除全部旧块 → 拉新触碰重建。
+     */
+    function resetForRenumber(insertAfterRound) {
+        const cut = parseInt(insertAfterRound, 10);
+        if (!(cut >= 0))
+            return;
+        const sid = state.sessionId || "";
+        cacheEpoch += 1;
+        diffCache = {};
+        loadInflight = {};
+        loadStartedAt = {};
+        touchedByRound = {};
+        Object.keys(lastRendered).forEach(function (k) { delete lastRendered[k]; });
+        Object.keys(pendingBump).forEach(function (rk) { delete pendingBump[rk]; });
+        shiftKeyedStore(doneMem, sid + ":", cut, function (entry) { return entry; });
+        persistDoneStore();
+        shiftOpenChoices(sid, cut);
+        try {
+            const inner = chatInner();
+            if (inner)
+                inner.querySelectorAll(".round-diff-inline").forEach(function (n) { n.remove(); });
+        }
+        catch (_) { /* 忽略 */ }
+        refreshTouched(true);
+    }
+    /** 按轮平移普通对象存储（doneMem）：sid 前缀 + 轮号后缀，cut 之后 +1。 */
+    function shiftKeyedStore(store, prefix, cut, mapValue) {
+        const keys = Object.keys(store);
+        if (!keys.length)
+            return;
+        const next = {};
+        keys.forEach(function (k) {
+            if (k.indexOf(prefix) !== 0) {
+                next[k] = store[k];
+                return;
+            }
+            const num = parseInt(k.slice(prefix.length), 10);
+            if (!(num > cut)) {
+                next[k] = store[k];
+                return;
+            }
+            next[prefix + String(num + 1)] = mapValue(store[k]);
+        });
+        Object.keys(store).forEach(function (k) { delete store[k]; });
+        Object.keys(next).forEach(function (k) { store[k] = next[k]; });
+    }
+    /** 按轮平移展开记忆（openChoices 键形如 sid:rounddiff:N）。 */
+    function shiftOpenChoices(sid, cut) {
+        if (!openChoices.size)
+            return;
+        const prefix = sid + ":rounddiff:";
+        const next = new Map();
+        openChoices.forEach(function (v, k) {
+            if (k.indexOf(prefix) !== 0) {
+                next.set(k, v);
+                return;
+            }
+            const num = parseInt(k.slice(prefix.length), 10);
+            next.set(!(num > cut) ? k : prefix + String(num + 1), v);
+        });
+        openChoices.clear();
+        next.forEach(function (v, k) { openChoices.set(k, v); });
     }
     // ---------- 轮底内联汇总块 ----------
     function findBlock(round) {
@@ -653,6 +725,7 @@ window.App = window.App || {};
         }
         loadInflight[key] = true;
         loadStartedAt[key] = Date.now();
+        const epoch = cacheEpoch;
         if (!cached || cached.sid !== state.sessionId)
             renderBodyState(block, "加载中…");
         const sid = state.sessionId;
@@ -677,6 +750,8 @@ window.App = window.App || {};
         promise.then(function (data) {
             loadInflight[key] = false;
             delete loadStartedAt[key];
+            if (epoch !== cacheEpoch)
+                return; // 重编后旧响应直接丢弃（轮号已失效）
             if (fetchStart) {
                 const cost = performance.now() - fetchStart;
                 // 慢请求打点（>2s）：区分“请求慢”与“渲染慢”，便于定位性能问题
@@ -691,36 +766,61 @@ window.App = window.App || {};
             diffCache[key] = { sid: sid, changes: hit ? hit.changes : -1, stats: stats, files: files };
             if (state.sessionId !== sid)
                 return; // 会话已切换：只留缓存，不碰 DOM
-            // 渲染当前块（发起块可能已被重建替换，用 findBlock 找替身，避免结果丢弃后无重试）
-            const current = findBlock(round);
-            const target = current || (block.isConnected && block.getAttribute("data-round") === String(round) ? block : null);
-            if (!target)
-                return;
-            if (!target.open) {
+            // 渲染目标：发起块（若仍在位）优先，同轮其余块中展开态的一并渲染——
+            // 窗口恢复偶发同轮重复块时 findBlock 只命中首个，渲染若落到不可见的
+            // 块上，用户眼前的块就永远“加载中”，直到下次 toggle 命中缓存
+            // （“多试几次可显示”）。折叠块只刷头，展开时命中缓存。
+            collectRoundBlocks(block, round).forEach(function (target) {
+                if (!target.open) {
+                    paintHead(target, round);
+                    return;
+                }
+                safeRenderBody(target, round, diffCache[key]);
                 paintHead(target, round);
-                return;
-            } // 已折叠：只刷头，展开时命中缓存
-            safeRenderBody(target, round, diffCache[key]);
-            paintHead(target, round);
+            });
         }, function (err) {
             loadInflight[key] = false;
             delete loadStartedAt[key];
+            if (epoch !== cacheEpoch)
+                return; // 重编后旧响应直接丢弃（轮号已失效）
             if (state.sessionId !== sid)
                 return;
-            const current = findBlock(round);
-            const target = current || (block.isConnected && block.getAttribute("data-round") === String(round) ? block : null);
-            if (!target || !target.open)
+            const openTargets = collectRoundBlocks(block, round).filter(function (t) { return t.open; });
+            if (!openTargets.length)
                 return;
             // 若缓存恰好就绪（并发成功），优先渲染缓存而不是报错
             const nowCached = diffCache[key];
             if (nowCached && nowCached.sid === state.sessionId) {
-                safeRenderBody(target, round, nowCached);
-                paintHead(target, round);
+                openTargets.forEach(function (target) {
+                    safeRenderBody(target, round, nowCached);
+                    paintHead(target, round);
+                });
                 return;
             }
             const msg = (err && (err.detail || err.message)) || "加载失败";
-            renderBodyError(target, round, msg);
+            openTargets.forEach(function (target) { renderBodyError(target, round, msg); });
         });
+    }
+    /** 同轮渲染目标收集：发起块优先去重，其余同轮块按文档序补齐。 */
+    function collectRoundBlocks(block, round) {
+        const seen = new Set();
+        const targets = [];
+        if (block && block.isConnected && block.getAttribute
+            && block.getAttribute("data-round") === String(round)) {
+            targets.push(block);
+            seen.add(block);
+        }
+        const inner = chatInner();
+        if (inner) {
+            Array.from(inner.querySelectorAll('.round-diff-inline[data-round="' + round + '"]'))
+                .forEach(function (b) {
+                if (!seen.has(b)) {
+                    targets.push(b);
+                    seen.add(b);
+                }
+            });
+        }
+        return targets;
     }
     /**
      * 轮底块全量同步（幂等）：清理锚点消失/新鲜数据下无改动的块；
@@ -921,6 +1021,7 @@ window.App = window.App || {};
         updateButtons: updateButtons,
         syncBlocks: updateInlineBlocks,
         noteSessionChanged: noteSessionChanged,
+        resetForRenumber: resetForRenumber,
     };
     document.addEventListener("DOMContentLoaded", function () {
         const backdrop = document.getElementById("roundDiffBackdrop");

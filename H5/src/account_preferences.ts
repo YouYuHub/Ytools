@@ -149,7 +149,7 @@ interface AccountPreferencesApi {
       if (pending[field] || (initial.ui && Object.hasOwn(initial.ui, field))) continue;
       try {
         const cached = rawGet(key);
-        const legacy = decode(key, cached == null && field === "theme" ? rawGet("theme-preference") : cached);
+        const legacy = decode(key, cached);
         if (legacy) pending[field] = { value: legacy.value, seed: true };
       } catch (_) { /* Only this account's namespaced cache is eligible for migration. */ }
     }

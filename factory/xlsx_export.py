@@ -27,9 +27,10 @@ _XML_DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
 # XML 1.0 非法控制字符（\t \n \r 除外）兜底清洗
 _ILLEGAL_XML_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
-# 单元格总数与列数硬上限，防内存/表格滥用
+# 单元格总数与列数硬上限，防内存/表格滥用（列上限取 xlsx 规范最大值 16384，
+# 实际约束主要靠总数上限；模型输出表通常远小于此）
 MAX_CELLS = 2_000_000
-MAX_COLS = 256
+MAX_COLS = 16384
 
 _STYLE_DEFAULT = 0
 _STYLE_HEADER = 1
@@ -100,6 +101,7 @@ def _pack_xlsx(matrix: list[list[tuple]]) -> bytes:
     """拼装 sheet XML + 共享字符串表，压缩为 xlsx 包。"""
     shared: list[str] = []          # 共享字符串去重表
     shared_index: dict[str, int] = {}
+    shared_refs = 0                 # 字符串单元格引用总数（sst count 口径，含重复引用）
     sheet_rows: list[str] = []
     for r, cells in enumerate(matrix, start=1):
         row_xml: list[str] = []
@@ -113,11 +115,13 @@ def _pack_xlsx(matrix: list[list[tuple]]) -> bytes:
                 # 表头即便为数字也按字符串展示，避免序号列变成数值列语义
                 if r == 1:
                     sid = _shared_index(shared, shared_index, text)
+                    shared_refs += 1
                     row_xml.append(f'<c r="{ref}" s="{style}" t="s"><v>{sid}</v></c>')
                 else:
                     row_xml.append(f'<c r="{ref}" s="{style}"><v>{text}</v></c>')
             else:
                 sid = _shared_index(shared, shared_index, _escape_text(text))
+                shared_refs += 1
                 ref = f"{col_name}{r}"
                 row_xml.append(f'<c r="{ref}" s="{style}" t="s"><v>{sid}</v></c>')
         if row_xml:
@@ -131,7 +135,7 @@ def _pack_xlsx(matrix: list[list[tuple]]) -> bytes:
     shared_xml = (
         _XML_DECL +
         '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
-        f'count="{len(shared)}" uniqueCount="{len(shared)}">'
+        f'count="{shared_refs}" uniqueCount="{len(shared)}">'
         + "".join(f"<si><t xml:space=\"preserve\">{item}</t></si>" for item in shared)
         + "</sst>"
     )

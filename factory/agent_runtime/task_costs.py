@@ -113,11 +113,10 @@ def current(request=None):
 
 @asynccontextmanager
 async def auxiliary_task(session, manager):
-    baseline = None
-    if not store.has_session(session):
-        baseline = store.legacy_baseline(await manager.get_file_text(), await manager.get_session_meta())
+    # 新会话首任务 baseline=None 即零基线；老会话基线已在 legacy_baseline
+    # 删除前一次性回填，此处不再懒加载（manager 参数保留以兼容旧调用签名）。
     task_id = "manual_compaction_" + uuid.uuid4().hex
-    store.create_task(task_id, session, baseline=baseline, kind="manual_compaction")
+    store.create_task(task_id, session, baseline=None, kind="manual_compaction")
     stopped = False
     token = CURRENT.set(BudgetTracker(task_id, session, lambda: stopped))
     final = "completed"

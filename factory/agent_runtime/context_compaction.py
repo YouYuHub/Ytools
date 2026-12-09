@@ -1164,7 +1164,6 @@ def _build_summary_request(
         parallel_tool_calls=None,
         session_id=session_id,
         use_backend_history=False,
-        backend_history_rounds=0,
         usage_role="compaction",
     )
     if isinstance(extra_body, dict) and extra_body:
@@ -1432,7 +1431,7 @@ async def _compact_session_history_local(
     `tail_rounds_limit` 限制"保留为原始对话的最近轮次"数量上限（<=0 或 None 不限制）。
     窗口外的轮次不会进入模型上下文，因此**必须进摘要**——否则这些轮次既不在
     上下文、也未进摘要，等于静默丢失（原始数据仍在 JSONL，但模型侧失忆）。
-    任务内路径按 backend_history_rounds 传入，保证"每轮要么进窗口、要么进摘要"。
+    任务内路径不限制保留轮次，保证"每轮要么进窗口、要么进摘要"。
 
     `trigger_reason` 记录本次压缩的触发来源（随 done 事件下发，供前端展示"为何
     此时压缩"）：`auto`=任务开始历史检查（历史超阈值）、`task`=任务内

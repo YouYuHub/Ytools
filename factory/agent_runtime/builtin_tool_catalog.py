@@ -386,7 +386,8 @@ READ_DOCUMENT_TOOL_DEFINITION = {'type': 'function',
 
 RUN_COMMAND_TOOL_DEFINITION = {'type': 'function',
  'function': {'name': 'run_command',
-              'description': '运行命令，每次新建 shell，默认短等 5000ms（交互式 1000ms）；未结束返回 job_id。'
+              'description': '终端归你（模型）所有：无可见窗口、无实时画面，用户无法接入或操作；输入只能经 write_stdin 代发，输出由你转述。'
+                             '运行命令，每次新建 shell，默认短等 5000ms（交互式 1000ms）；未结束返回 job_id。'
                              '用 poll_command(job_id) 续取输出，stop_command(job_id) 停止。'
                              '需输入设 interactive=true，需终端再加 tty=true；独立服务用 background=true。文件读写优先专用工具。'
                              'PowerShell 5.1 收发 JSON 中文必须带 charset=utf-8（请求 ContentType 与响应头都要），'
@@ -426,7 +427,7 @@ RUN_COMMAND_TOOL_DEFINITION = {'type': 'function',
                                             'yield_time_ms': {'type': 'integer', 'minimum': 0, 'maximum': 120000,
                                                               'description': '启动后最多等待多久，默认 5000ms（交互式默认 1000ms），0 立即返回。与 background 互斥；总超时仍由 timeout_seconds 控制。'},
                                             'interactive': {'type': 'boolean', 'default': False,
-                                                            'description': '保持 stdin 可写（编码跟随会话终端实际代码页）；用 write_stdin 继续输入。与 background 互斥，任务结束时停止。'},
+                                                            'description': '保持 stdin 可写（编码跟随会话终端实际代码页）；用 write_stdin 继续输入。与 background 互斥；job 结束（stop/超时/进程退出）时停止，调用返回不关闭。'},
                                             'tty': {'type': 'boolean', 'default': False,
                                                     'description': '启用伪终端（默认 120×30，可用 tty_cols/tty_rows 调整），自动启用 interactive。用于 REPL/需 TTY 的程序；输出可能含 ANSI 控制码。'},
                                             'tty_cols': {'type': 'integer', 'minimum': 20, 'maximum': 500, 'default': 120,
@@ -439,7 +440,7 @@ RUN_COMMAND_TOOL_DEFINITION = {'type': 'function',
                                              'env': {'type': 'object', 'additionalProperties': {'type': 'string'},
                                                      'description': '临时环境变量 {名: 值}，仅本次调用生效，不污染宿主。'},
                                              'raw': {'type': 'boolean', 'default': False,
-                                                     'description': 'true 保留 tty 原始 ANSI 控制码。'}},
+                                                     'description': 'true 保留 ANSI 控制码（仅 tty 有效：tty 默认剥离，非 tty 本就不剥离）。'}},
                              'required': ['command'],
                              'additionalProperties': False}}}
 
@@ -464,14 +465,14 @@ POLL_COMMAND_TOOL_DEFINITION = {'type': 'function',
                                             'encoding': {'type': 'string', 'maxLength': 64,
                                                          'description': '默认自动识别；乱码时指定如 gbk，后续沿用；空字符串恢复自动识别。'},
                                             'raw': {'type': 'boolean', 'default': False,
-                                                    'description': 'true 保留 tty 原始 ANSI 控制码。'}},
+                                                    'description': 'true 保留 ANSI 控制码（仅 tty 有效：tty 默认剥离，非 tty 本就不剥离）。'}},
                              'required': ['job_id'],
                              'additionalProperties': False}}}
 
 
 STOP_COMMAND_TOOL_DEFINITION = {'type': 'function',
  'function': {'name': 'stop_command',
-              'description': '停止当前会话命令的进程树并保留日志；任务已结束时返回其当前状态。',
+              'description': '停止当前会话命令的进程树并保留日志；任务已结束时返回其当前状态。停止后 status=stopped 且 exit_code=null 属正常（被终止无退出码），以 status 为准。',
               'parameters': {'type': 'object',
                              'properties': {'job_id': {'type': 'string',
                                                        'description': 'run_command 返回的 job_id',
@@ -495,15 +496,16 @@ LIST_JOBS_TOOL_DEFINITION = {'type': 'function',
 
 WRITE_STDIN_TOOL_DEFINITION = {'type': 'function', 'function': {
     'name': WRITE_STDIN_NAME,
-    'description': '向当前任务/代理的交互命令输入 UTF-8 文本，自动续取输出；换行须显式写入 chars。空输入等同 poll_command。',
+    'description': '向本会话的交互进程写入 UTF-8 文本并续取输出（进程无可见窗口，用户无法接入，只能代发）。提交用 key=enter（tty/管道通用）；纯 chars 须按模式加换行：tty 发 \\r、管道发 \\n。空输入等同 poll_command。',
     'parameters': {'type': 'object', 'properties': {
         'job_id': {'type': 'string', 'maxLength': 256, 'pattern': '^bg_[A-Za-z0-9_]+$',
                    'description': 'run_command 返回的 job_id；发送输入须已启用 interactive'},
         'chars': {'type': 'string', 'default': '', 'maxLength': 16384,
-                  'description': '原样发送；提交一行加换行（另有 64KiB 上限）。'},
+                  'description': '发送（tty 尾部孤换行自动转回车提交，其余原样）；提交一行加换行（另有 64KiB 上限）。输入可能经终端回显落盘到任务日志，勿传真实密码/密钥。'},
         'key': {'type': 'string', 'default': '', 'maxLength': 32,
                 'description': '控制键（与 chars 可叠加）：enter/tab/esc/backspace/ctrl+c/ctrl+d/ctrl+z/'
-                               'up/down/left/right/home/end/pageup/pagedown/delete。tty 下方向键有效；'
+                               'up/down/left/right/home/end/pageup/pagedown/delete。enter 按模式自动选换行符（tty 发 \\r、管道发 \\n，通用提交方式）；'
+                               'tty 下方向键有效；'
                                '管道下 ctrl+c 对读 stdin 的程序有效，原生控制台程序需 tty=true。'},
         'eof': {'type': 'boolean', 'default': False,
                 'description': '发送完 chars 后关闭管道 stdin；PTY 不支持此选项。'},

@@ -981,7 +981,7 @@ class SubAgentRunner:
         """构造子任务请求：参数填充优先级 sub_agent_model.parameter > 内置默认。
 
         ChatLLMRequest 内置默认（temperature 0.7 / top_p 1.0 / presence_penalty
-        2.0 / reasoning_effort medium / max_tokens 8192）与父级入口一致；角色
+        2.0 / reasoning_effort 不发送 / max_tokens 8192）与父级入口一致；角色
         parameter（分桶后的生效参数）按字段覆盖。非标准参数（enable_thinking
         等）走 extra_body。
         """
@@ -1026,8 +1026,8 @@ class SubAgentRunner:
                 request.max_tokens = int(parameter["max_tokens"])
             except (TypeError, ValueError):
                 pass
-        if "reasoning_effort" in parameter:
-            request.reasoning_effort = str(parameter["reasoning_effort"] or request.reasoning_effort)
+        if parameter.get("reasoning_effort"):
+            request.reasoning_effort = str(parameter["reasoning_effort"])
         extra_body = parameter.get("extra_body")
         if isinstance(extra_body, dict) and extra_body:
             request.extra_body = dict(extra_body)

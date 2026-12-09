@@ -40,7 +40,7 @@ def parameters(request, config, stream):
         value = getattr(request, key, None)
         if key in explicit and value is not None and caps.get(key) is not False:
             result[key] = copy.deepcopy(value)
-    if "reasoning_effort" in explicit and caps.get("reasoning_effort") is not False:
+    if "reasoning_effort" in explicit and request.reasoning_effort is not None and caps.get("reasoning_effort") is not False:
         result.setdefault("reasoning", {}).setdefault("effort", request.reasoning_effort)
     reserved = {"model", "store", "stream", "input", "instructions", "tools", "tool_choice",
                 "previous_response_id", "conversation", "max_tokens", "max_output_tokens",

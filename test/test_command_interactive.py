@@ -311,3 +311,66 @@ def test_tty_size_options_validated(logs, args):
         '_session_id': 'interactive-test', **args})
     assert result['success'] is False
     assert not list(logs.glob('*.meta.json'))
+
+
+@pytest.mark.parametrize('chars,key_name,tty,eof,expected,tip', [
+    # key=enter 自带提交：剥掉 chars 尾部冗余换行
+    ('abc\n', 'enter', False, False, 'abc', '剥离'),
+    ('abc\r\n', 'enter', True, False, 'abc', '剥离'),
+    ('abc', 'enter', True, False, 'abc', ''),
+    ('', 'enter', True, False, '', ''),
+    # tty：尾部孤 \n 转为单个 \r（tty 下 \n 永不提交）
+    ('abc\n', '', True, False, 'abc\r', 'tty'),
+    ('abc\n\n', '', True, False, 'abc\r', 'tty'),
+    ('\n', '', True, False, '\r', 'tty'),
+    # tty：已有 \r / 无尾部换行一律不动
+    ('abc\r\n', '', True, False, 'abc\r\n', ''),
+    ('abc\r', '', True, False, 'abc\r', ''),
+    ('abc', '', True, False, 'abc', ''),
+    ('', '', True, False, '', ''),
+    # 管道：尾部孤 \r 不改动只提示（保留 \r 用法）；eof 关闭时不提示
+    ('abc\r', '', False, False, 'abc\r', 'key=enter'),
+    ('\r', '', False, False, '\r', 'key=enter'),
+    ('abc\r', '', False, True, 'abc\r', ''),
+    # 管道：\n 结尾与无换行一律不动
+    ('abc\n', '', False, False, 'abc\n', ''),
+    ('abc', '', False, False, 'abc', ''),
+])
+def test_normalize_stdin_line_ending_matrix(chars, key_name, tty, eof, expected, tip):
+    out, got_tip = bt._normalize_stdin_line_ending(chars, key_name, tty, eof)
+    assert out == expected
+    assert (tip in got_tip) if tip else (got_tip == '')
+
+
+def test_tty_trailing_newline_submits_after_normalize(logs):
+    # 模型实测踩坑：tty 下 'alpha\n' 永不提交；归一化后应提交并带 tip
+    result = launch(logs, "a=input('first>')\nprint('one:'+a,flush=True)",
+                    shell='cmd', tty=True)
+    value = send(result, 'alpha\n')
+    assert value.get('input_tip'), value
+    final, output = finish(value)
+    assert 'one:alpha' in output, output
+
+
+def test_pipe_trailing_cr_warns_without_changing_bytes(logs):
+    result = launch(logs, "import sys\nfor line in sys.stdin: print('echo:'+line.strip(),flush=True)")
+    value = send(result, 'abc\r')
+    assert 'key=enter' in value.get('input_tip', ''), value
+    # \r 未提交：补发 \n 后行完整到达（若归一化动过字节，此处会多出一行或乱序）
+    value = send(value, '\n')
+    pieces = [value.get('output', '')]
+    final, output = finish(send(value, eof=True))
+    assert (''.join(pieces) + output).count('echo:abc') == 1, output
+
+
+def test_enter_with_trailing_newline_submits_once(logs):
+    # chars 尾部换行 + key=enter：剥离冗余换行，只提交一次（无空行误提交）
+    result = launch(logs, "a=input('first>')\nprint('one:'+a,flush=True)\nb=input('second>')\nprint('two:'+b,flush=True)",
+                    shell='cmd', tty=True)
+    one = send(result, 'beta\n', key='enter')
+    assert '剥离' in one.get('input_tip', ''), one
+    two = send(one, 'gamma', key='enter')
+    pieces = [one.get('output', ''), two.get('output', '')]
+    final, output = finish(two)
+    text = ''.join(pieces) + output
+    assert 'one:beta' in text and 'two:gamma' in text, text

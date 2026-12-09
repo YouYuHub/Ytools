@@ -46,10 +46,10 @@ test('migrate only missing account-scoped UI fields using conditional merge', as
   assert.equal(JSON.parse(f.calls[0].opts.body).only_if_unset,true);
   assert.equal(f.calls[0].opts.headers.get('X-Ytools-Expected-Account'),'alice');
 });
-test('legacy theme name migrates only inside this account namespace', async t => {
+test('retired theme key names are ignored and never imported', async t => {
   const f=setup({storage:{'ytools:user:alice:theme-preference':'light','theme-preference':'dark'}});
   t.after(()=>f.dom.window.close()); await f.w.AccountPreferences.flush();
-  assert.equal(f.server().ui.theme,'light');
+  assert.ok(!Object.hasOwn(f.server().ui,'theme'));
 });
 test('edits batch to server; logout keeps only safe UI values and clears drafts', async t => {
   const f=setup(); t.after(()=>f.dom.window.close());

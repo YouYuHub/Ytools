@@ -2608,42 +2608,53 @@ body.chat-settings-open { overflow: hidden; }
     border-radius: var(--radius-sm);
   }
 
-  // 固定补充输入框（问答之外的可选说明）：虚线边框区分于正式题目
-  .ask-supplement {
+  // 提问弹窗统一输入框（对齐主输入框）：附件预览在上、补充文本在下、按钮行在底
+  .ask-composer {
     display: flex;
     flex-direction: column;
     gap: 8px;
     padding: 12px 14px;
-    border: 1px dashed var(--border-strong);
+    background: var(--bg-composer);
+    border: 1px solid var(--border);
     border-radius: var(--radius-sm);
+    box-shadow: var(--shadow-soft);
+    transition: background-color 0.2s ease, border-color 0.2s ease,
+      box-shadow 0.2s ease;
 
-    .ask-question-text {
-      font-weight: 500;
-      color: var(--text-secondary);
+    &:hover {
+      border-color: var(--border-strong);
+    }
+
+    &:focus-within {
+      border-color: var(--border-strong);
+      box-shadow: 0 0 0 2px var(--focus-halo), var(--shadow-soft);
     }
 
     .ask-custom {
       min-height: 60px;
+      border: none;
+      background: transparent;
+      box-shadow: none;
+      padding-left: 0;
+      padding-right: 0;
+      resize: vertical;
+
+      &:focus {
+        outline: none;
+      }
     }
   }
 
-  // 回答附件（可选）：粘贴/选择的媒体与文档，52px 方块网格预览（同输入框附件）
-  .ask-attachments {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 12px 14px;
-    border: 1px dashed var(--border-strong);
-    border-radius: var(--radius-sm);
-  }
-
   .ask-attach-hint {
+    flex: 1;
+    align-self: center;
     font-size: 12px;
     color: var(--text-tertiary);
   }
 
   .ask-attach-row {
     display: flex;
+    align-items: center;
     gap: 8px;
   }
 

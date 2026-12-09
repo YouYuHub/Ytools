@@ -474,7 +474,7 @@
     setupMaxTokensRange(initMaxTokens);
     topP.value = String(params.top_p != null ? Number(params.top_p) : defaults.top_p);
     presencePenalty.value = String(params.presence_penalty != null ? Number(params.presence_penalty) : defaults.presence_penalty);
-    reasoningEffort.value = params.reasoning_effort || defaults.reasoning_effort;
+    reasoningEffort.value = params.reasoning_effort || "";
     const extra = params.extra_body || {};
     enableThinking.checked = extra.enable_thinking != null ? Boolean(extra.enable_thinking) : defaults.enable_thinking;
     // 自定义请求头按该角色生效值回填（会话覆盖 → 全局默认）
@@ -521,6 +521,18 @@
     });
     messagesTemperatureRow.classList.toggle("hidden", !messages || !supportsMessageParameter(model, "temperature"));
     messagesTopPRow.classList.toggle("hidden", !messages || !supportsMessageParameter(model, "top_p"));
+    syncReasoningEffortAvailability(model, completions);
+  }
+
+  // chat 补全：模型声明不支持 reasoning_effort 时禁用思考深度下拉并置空（保存时不写入桶）。
+  function syncReasoningEffortAvailability(model: any, completions: any) {
+    if (completions && !supportsMessageParameter(model, "reasoning_effort")) {
+      reasoningEffort.disabled = true;
+      reasoningEffort.value = "";
+      reasoningEffort.title = "该模型声明不支持 reasoning_effort，已禁用";
+    } else {
+      reasoningEffort.title = "";
+    }
   }
 
   function markParamDirty() {
@@ -729,9 +741,11 @@
       temperature: Number(draft ? draft.temperature : temperature.value),
       top_p: Number(draft ? draft.topP : topP.value),
       presence_penalty: Number(draft ? draft.presencePenalty : presencePenalty.value),
-      reasoning_effort: draft ? draft.reasoningEffort : reasoningEffort.value,
       extra_body: { enable_thinking: draft ? draft.enableThinking : enableThinking.checked },
     };
+    // 思考深度可选：留空不写入桶（服务端不发送）；模型声明不支持时同样不写入。
+    const effortValue = draft ? draft.reasoningEffort : reasoningEffort.value;
+    if (effortValue && supportsMessageParameter(model, "reasoning_effort")) param.reasoning_effort = effortValue;
     const maxTokensDraft = draft ? draft.maxTokens : maxTokens.value;
     if (apiType === "responses") param.max_output_tokens = Number(maxTokensDraft);
     else param.max_tokens = Number(maxTokensDraft);
@@ -921,6 +935,7 @@
       presencePenalty.value = String(merged.presence_penalty);
       reasoningEffort.value = merged.reasoning_effort;
       enableThinking.checked = merged.enable_thinking;
+      syncReasoningEffortAvailability(model, apiType === "chat_completions");
     }
     if (apiType === "responses") { renderResponsesFields({}); updateProtocolControls(); }
     if (apiType === "messages") {

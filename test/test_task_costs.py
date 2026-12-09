@@ -118,11 +118,8 @@ def test_token_boundary_late_title_and_unknown_usage():
     assert store.status("t")["estimated_calls"] == 1
 
 
-def test_old_history_baseline_adds_children_once():
-    event = {"event": "sub_agent", "phase": "done", "agent_id": "a", "usage_total": {"prompt_tokens": 10, "completion_tokens": 2}}
-    text = json.dumps({"event": "chat_round", "events": [event, event]})
-    baseline = store.legacy_baseline(text, {"usage": {"total_tokens": 100, "prompt_tokens": 90, "completion_tokens": 10}})
-    store.create_task("t", "s", baseline=baseline)
+def test_session_baseline_applies_once_per_session():
+    store.create_task("t", "s", baseline={"total_tokens": 112, "prompt_tokens": 100, "completion_tokens": 12})
     store.create_task("next", "s", baseline={"total_tokens": 9999})
     assert store.session_summary("s")["usage"]["total_tokens"] == 112
     store.delete_session("s")

@@ -58,7 +58,7 @@ python main.py
 
 - `ownership_name` 为供应商顶层键名，`model_name` 为 `models` 内的模型键名；`id` 为请求 API 时实际发送的模型 id（缺省时使用键名）。
 - `model_selection` 支持四个角色：`chat_model`（聊天）、`compaction_model`（上下文压缩）、`title_model`（会话标题）、`sub_agent_model`（子智能体）；角色选择校验支持 chat-completions、messages 和 responses，子智能体已可为该角色单独选模，协议行为以各角色的运行时适配为准。
-- 可选 `parameterCapabilities` 用于声明 Messages/Responses 模型不支持的原生参数（例如 `{"temperature": false, "top_p": false, "thinking_budget": false}`）；默认未声明的参数由供应商自行决定。服务端会再次过滤标记为 `false` 的字段，避免旧会话参数发到上游。
+- 可选 `parameterCapabilities` 用于声明模型不支持的原生参数（例如 `{"temperature": false, "top_p": false, "thinking_budget": false, "reasoning_effort": false}`），三协议（chat-completions / messages / responses）通用；默认未声明的参数由供应商自行决定。服务端会在最终发包边界过滤标记为 `false` 的字段，避免旧会话参数发到上游。chat-completions 的思考深度（reasoning_effort）为可选项：参数面板留空则不发送。
 - 角色的 `parameter`（生成参数）按协议分桶存放（`chat_completions` / `messages` / `responses`），`headers` 为自定义请求头；两者均可省略，也可以直接在前端「参数」面板中修改（写入同一份配置）。
 - 可选 `supportDocTypes`（例如 `[".pdf", ".docx"]`）声明模型原生接受的文档扩展名。它独立于 `vision` 图片能力；启用 `read_document` 后按目标扩展名选择读取方式。不支持原生表格的模型会获得保留表头和原始行号的 Markdown 表格，支持工作表选择和按行续读；文本支持 `offset` / `limit`，结果按当前模型预算分页。原生 PDF 支持页区间；原生文件只发送一次。XLSX/XLS 解析分别需要 `openpyxl`/`xlrd`，详见 [文档读取参数](docs/api_docs.md#内置-read_document-工具factoryagent_runtimebuiltin_toolspy)。
 - 内置工具按需勾选，见 [使用简表](docs/builtin_tools.md)。文件工具支持按行读取、精确编辑、多文件补丁及大文本压缩快照回退；`write_file` 必须明确 `mode=create|overwrite|append`。`search_files` 默认按需扫描，并同时启用 `list_files`；可选 `.gitignore`，结果按游标续读。勾选 `run_command` 同时启用 `poll_command/write_stdin/stop_command`，默认短等待，查询只传 job_id 自动续读，支持交互输入及可选 PTY。`ask_user` 暂停同轮其他调用，前台命令随任务停止而取消；后台任务独立管理。

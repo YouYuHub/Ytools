@@ -700,3 +700,41 @@ test("mermaid: applyMermaidSvg 注入的宽度同乘 --md-zoom", async function 
   assert.ok(String(holder._svg.style.maxWidth).includes("var(--md-zoom, 1)"), String(holder._svg.style.maxWidth));
   delete global.mermaid;
 });
+
+test("render: 同行多个斜体各自闭合，不跨 * 吞并", function () {
+  const html = Markdown.render("*a* and *b*");
+  assert.ok(html.includes("<em>a</em>"), html);
+  assert.ok(html.includes("<em>b</em>"), html);
+  assert.strictEqual((html.match(/<em>/g) || []).length, 2, html);
+  assert.ok(!html.includes("<em>a* and *b</em>"), html);
+});
+
+test("render: 斜体内可嵌套粗体", function () {
+  const html = Markdown.render("*a **b** c*");
+  assert.ok(html.includes("<em>a <strong>b</strong> c</em>"), html);
+});
+
+test("render: 未闭合的 * 不生成斜体", function () {
+  const html = Markdown.render("*a and b");
+  assert.ok(!html.includes("<em>"), html);
+  assert.ok(html.includes("*a and b"), html);
+});
+
+test("render: 同行多个粗体各自闭合", function () {
+  const html = Markdown.render("**a** and **b**");
+  assert.ok(html.includes("<strong>a</strong>"), html);
+  assert.ok(html.includes("<strong>b</strong>"), html);
+  assert.strictEqual((html.match(/<strong>/g) || []).length, 2, html);
+});
+
+test("render: 链接 URL 支持一级括号（如维基百科）", function () {
+  const url = "https://en.wikipedia.org/wiki/PC_Tools_(Central_Point_Software)";
+  const html = Markdown.render("[wiki](" + url + ")");
+  assert.ok(html.includes('<a href="' + url + '" target="_blank" rel="noopener">wiki</a>'), html);
+});
+
+test("render: 普通链接不受括号规则影响", function () {
+  const html = Markdown.render("[a](https://x.com/a_b) tail");
+  assert.ok(html.includes('<a href="https://x.com/a_b" target="_blank" rel="noopener">a</a>'), html);
+  assert.ok(html.includes("tail"), html);
+});

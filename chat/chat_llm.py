@@ -415,6 +415,7 @@ class ChatLLM:
         request: ChatLLMRequest,
         stream: bool,
         model_name: str,
+        config: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         if request is None:
             raise ValueError("request 参数不能为 None")
@@ -427,9 +428,10 @@ class ChatLLM:
             "top_p": request.top_p,
             "presence_penalty": request.presence_penalty,
         }
-        # if request.reasoning_effort and ChatLLM.should_include_reasoning_effort(model_name):
-        #     payload["reasoning_effort"] = request.reasoning_effort
-        payload["reasoning_effort"] = request.reasoning_effort
+        # reasoning_effort 可选：仅显式设置且非空时发送（部分服务检测到该字段直接拒收）。
+        # 口径与 responses 协议一致（model_fields_set 显式门控）。
+        if "reasoning_effort" in request.model_fields_set and request.reasoning_effort:
+            payload["reasoning_effort"] = request.reasoning_effort
         if request.tools is not None:
             serialized_tools: List[Dict[str, Any]] = []
             for tool in request.tools:
@@ -451,6 +453,13 @@ class ChatLLM:
                 for key, value in request.extra_body.items()
                 if key not in reserved_keys
             })
+        # 模型 parameterCapabilities 声明为 false 的字段在最终发包边界过滤
+        # （与 messages 协议同口径；旧会话/旧参数桶的遗留值无法绕过）。
+        capabilities = (config or {}).get("parameterCapabilities") or (config or {}).get("parameter_capabilities") or {}
+        if isinstance(capabilities, dict):
+            for key, supported in capabilities.items():
+                if supported is False:
+                    payload.pop(key, None)
         return payload
 
     @staticmethod
@@ -724,6 +733,7 @@ class ChatLLM:
                     request,
                     stream=True,
                     model_name=chat_config["selected_model_id"],
+                    config=chat_config,
                 )
                 if retry_messages is not None:
                     payload["messages"] = retry_messages
@@ -1073,6 +1083,7 @@ class ChatLLM:
                     request,
                     stream=True,
                     model_name=chat_config["selected_model_id"],
+                    config=chat_config,
                 )
                 if retry_messages is not None:
                     payload["messages"] = retry_messages
@@ -1455,6 +1466,7 @@ class ChatLLM:
                 request,
                 stream=False,
                 model_name=chat_config["selected_model_id"],
+                config=chat_config,
             )
             if retry_messages is not None:
                 payload["messages"] = retry_messages

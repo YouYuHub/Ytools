@@ -129,6 +129,14 @@ class WebClickTests(unittest.TestCase):
             with patch.object(s, "_http_request", return_value=_response(PAGE)):
                 s._web_click_impl("https://test.example/article", 0)
 
+    def test_click_huge_number_uses_same_friendly_message(self):
+        # 超上限（schema 已放开）与编号不存在同口径：报当前页面实际链接数
+        with patch.object(s, "_http_request", return_value=_response(PAGE)):
+            with self.assertRaises(ValueError) as ctx:
+                s._web_click_impl("https://test.example/article", 99)
+        self.assertIn("链接编号 99 不存在", str(ctx.exception))
+        self.assertIn("只有", str(ctx.exception))
+
     def test_click_survives_tiny_remaining_budget(self):
         # 来源页几乎耗尽总预算时，嵌套打开仍应通过参数校验（钳制到 1 秒），
         # 实际超时由外层 deadline 决定，不应报“timeout_seconds 必须为 …”。

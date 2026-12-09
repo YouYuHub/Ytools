@@ -21,9 +21,9 @@ Windows 上短暂占用命令记录／输入回执文件时，原子替换会有
 
 - `run_command(..., interactive=true)` 保持 UTF-8 管道 stdin 可写，默认短等 1000ms 返回；`tty=true` 自动启用交互，提供伪终端（默认 120×30，可用 `tty_cols`/`tty_rows` 调整），适用于 REPL。Windows 需要项目依赖 `pywinpty`，POSIX 使用系统 PTY。两者均与 `background=true` 互斥，继承前台任务生命周期和总超时。
 - 非 tty 下 stdin 是管道/DEVNULL：要求真实控制台 stdin 的命令（如 `timeout`，会检查 stdin 是否为控制台）会被直接拒绝（`Input redirection is not supported`，exit=1，中英文两版），与转义无关，加 `interactive=true` 也无用——此时结果会自动附带指引：加 `tty=true` 重试（已验证 `timeout /t 3 /nobreak` 在 tty 下 exit=0），或只等待 N 秒时改用 `ping -n N+1 127.0.0.1 >nul`（cmd）/`Start-Sleep -Seconds N`（PowerShell）。同类实测：`pause` 直接返回（exit=0）、`choice` 取默认值（exit=选择序号，属正常语义）、`set /p` 取空，均不受影响。
-- `write_stdin(job_id, chars, cursor?, wait_seconds?, eof?, request_id?)` 原样发送并自动续取输出，默认无输出时最多等 1 秒，通常不用传 cursor。提交一行须显式包含换行（如管道 `\n`，终端回车 `\r`）。单次最多 16384 字符/64KiB；`eof=true` 关闭管道 stdin，PTY 拒绝此选项。无输入且不带 request_id 时等同 `poll_command(job_id)`，也可读取非交互命令。
+- `write_stdin(job_id, chars, cursor?, wait_seconds?, eof?, request_id?)` 原样发送并自动续取输出，默认无输出时最多等 1 秒，通常不用传 cursor。提交一行须显式包含换行（如管道 `\n`，终端回车 `\r`）。单次最多 16384 字符/64KiB；`eof=true` 关闭管道 stdin，PTY 拒绝此选项。回车归一化：key=enter 时剥掉 chars 尾部冗余换行；tty 下尾部孤换行自动转为单个回车提交；管道下尾部孤回车不改动仅提示。改写/提示经回执 input_tip 告知，其余输入逐字节原样发送。无输入且不带 request_id 时等同 `poll_command(job_id)`，也可读取非交互命令。
 - 输入或查询输入回执限制在同一会话、任务和代理，发送前检查进程身份；只读日志按会话校验。ask 权限模式下，非空输入或 EOF 须审批，并绑定审批时的终端身份；空输入不另审批。
-- 结果含 `input_status=accepted|queued|writing|failed|not_sent`、`input_bytes`、`request_id` 和增量输出字段。`accepted` 只表示已写入 stdin，不代表程序处理成功。只传 `job_id/request_id` 可查回执，不重发输入；需重试时沿用同一 `request_id` 与原文，相同 ID 不重发、内容不同会拒绝。每个终端最多 1024 个输入请求；输入队列正文被处理后删除，回执仅保留摘要与状态。进程异常退出时 `writing` 可能表示部分写入，不能换 ID 自动重发。
+- 结果含 `input_status=accepted|queued|writing|failed|not_sent`、`input_bytes`、`request_id`、`input_tip`（仅归一化/提示触发时出现）和增量输出字段。`accepted` 只表示已写入 stdin，不代表程序处理成功。只传 `job_id/request_id` 可查回执，不重发输入；需重试时沿用同一 `request_id` 与原文，相同 ID 不重发、内容不同会拒绝。每个终端最多 1024 个输入请求；输入队列正文被处理后删除，回执仅保留摘要与状态。进程异常退出时 `writing` 可能表示部分写入，不能换 ID 自动重发。
 - PTY 输出可含 ANSI 控制码、输入回显和屏幕重绘；当前页面按文本日志展示，不实现终端屏幕模拟。界面保留查看、下载与停止入口；模型通过工具发送输入。控制字符由程序及所在终端决定。
 
 ## 页面行为

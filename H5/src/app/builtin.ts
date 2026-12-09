@@ -326,18 +326,9 @@
       item.appendChild(custom);
       askQuestions.appendChild(item);
     });
-    // 固定补充输入框（与题目数量无关，始终追加在末尾）：用户可输入问答之外
-    // 的说明；非空时随回答消息以「【补充说明】」段落发送，模型无需知道该机制。
-    const supplement = el("div", "ask-supplement");
-    supplement.appendChild(el("div", "ask-question-text", "补充说明（可选）"));
-    const supplementInput = document.createElement("textarea");
-    supplementInput.rows = 2;
-    supplementInput.className = "ask-custom ask-supplement-input";
-    supplementInput.placeholder = "问答之外想补充的内容…（填写后随回答一起发送；留空忽略）";
-    supplementInput.setAttribute("aria-label", "补充说明");
-    if (draft && typeof draft.supplement === "string") supplementInput.value = draft.supplement;
-    supplement.appendChild(supplementInput);
-    askQuestions.appendChild(supplement);
+    // 统一输入框（对齐主输入框布局）：附件预览在上、补充文本在下、按钮行在底。
+    // 补充说明（可选，与题目数量无关）：用户可输入问答之外的说明；非空时随
+    // 回答消息以「【补充说明】」段落发送，模型无需知道该机制。
     // 回答附件（可选）：粘贴图片/音视频或按钮选择文件（含文档），缩略图预览，
     // 提交时随回答文本一起发送。暂存挂在 askQuestions 元素上（弹窗级隔离，
     // 不污染主输入框的 pendingMedia）；有关闭前的草稿则直接认领其数组。
@@ -347,9 +338,15 @@
     askQuestions._askQueue = null; // 懒初始化：旧切片桩无 Promise，render 时不碰
     askQuestions._askDisposed = false;
     askQuestions._askSessionId = state.sessionId;
-    const attachWrap = el("div", "ask-attachments");
-    attachWrap.appendChild(el("div", "ask-question-text", "附件（可选）"));
-    attachWrap.appendChild(el("div", "ask-attach-hint", "可粘贴图片，或添加图片、音视频、文档，随回答一起发送"));
+    const composer = el("div", "ask-composer");
+    composer.appendChild(el("div", "ask-attach-grid"));
+    const supplementInput = document.createElement("textarea");
+    supplementInput.rows = 2;
+    supplementInput.className = "ask-custom ask-supplement-input";
+    supplementInput.placeholder = "问答之外想补充的内容…（填写后随回答一起发送；留空忽略）";
+    supplementInput.setAttribute("aria-label", "补充说明");
+    if (draft && typeof draft.supplement === "string") supplementInput.value = draft.supplement;
+    composer.appendChild(supplementInput);
     const attachRow = el("div", "ask-attach-row");
     const attachButton = el("button", "ask-attach-button", "添加附件");
     attachButton.type = "button";
@@ -366,9 +363,9 @@
     });
     attachRow.appendChild(attachButton);
     attachRow.appendChild(attachInput);
-    attachWrap.appendChild(attachRow);
-    attachWrap.appendChild(el("div", "ask-attach-grid"));
-    askQuestions.appendChild(attachWrap);
+    attachRow.appendChild(el("div", "ask-attach-hint", "可粘贴图片，或添加图片、音视频、文档，随回答一起发送"));
+    composer.appendChild(attachRow);
+    askQuestions.appendChild(composer);
     // 粘贴监听挂在容器上（冒泡覆盖所有作答框），只绑定一次
     if (!askQuestions._askPasteBound) {
       askQuestions._askPasteBound = true;

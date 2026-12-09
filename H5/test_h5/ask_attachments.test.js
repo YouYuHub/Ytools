@@ -91,19 +91,21 @@ function pasteFiles(h, target, files) {
   return ev;
 }
 
-test('渲染：附件区位于补充框之后，暂存初始化为空', (t) => {
+test('渲染：统一输入框含附件区（预览上、文本下、按钮行底），暂存初始化为空', (t) => {
   const h = harness(QS1);
   t.after(() => h.dom.window.close());
-  const wrap = h.askQuestions.querySelector('.ask-attachments');
-  assert.ok(wrap, '应渲染附件区');
+  const wrap = h.askQuestions.querySelector('.ask-composer');
+  assert.ok(wrap, '应渲染统一输入框');
   assert.ok(wrap.querySelector('.ask-attach-button'), '应有添加按钮');
   assert.ok(wrap.querySelector('.ask-attach-input'), '应有隐藏文件框');
   assert.ok(wrap.querySelector('.ask-attach-grid'), '应有预览网格');
+  assert.ok(wrap.querySelector('.ask-supplement-input'), '应有补充文本框');
   assert.equal(h.askQuestions._askMedia.length, 0);
   assert.equal(h.askQuestions._askDocs.length, 0);
-  // 顺序：题目 → 补充说明 → 附件
-  const kids = Array.from(h.askQuestions.children).map((n) => n.className);
-  assert.ok(kids.indexOf('ask-supplement') < kids.indexOf('ask-attachments'));
+  // 顺序：题目 → 统一输入框（末尾）；框内：预览网格 → 补充文本 → 按钮行
+  assert.ok(h.askQuestions.lastElementChild.classList.contains('ask-composer'));
+  const order = Array.from(wrap.children).map((n) => n.className);
+  assert.deepEqual(order, ['ask-attach-grid', 'ask-custom ask-supplement-input', 'ask-attach-row']);
 });
 
 test('文件选择：媒体与文档分流暂存并渲染预览', async (t) => {

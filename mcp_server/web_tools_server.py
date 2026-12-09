@@ -587,7 +587,8 @@ def _extract_tag_blocks(html_text: str, tag_spec: str) -> list:
     for spec in specs:
         match = _TAG_SPEC_PATTERN.fullmatch(spec.strip())
         if not match:
-            raise ValueError(f"tag 参数格式不合法: {spec}（示例：div、div#main、div.content、h2,p）")
+            raise ValueError(f"tag 参数格式不合法: {spec}（示例：div、div#main、div.content、h2,p；"
+                             "不支持空格组合/后代选择器，请用逗号分隔多个简单选择器）")
         conditions = [("id" if part[0] == "#" else "class", part[1:])
                       for part in re.findall(r"[.#][\w-]+", match.group(2))]
         selectors.append((match.group(1).lower(), conditions))
@@ -758,7 +759,10 @@ def _http_request(url: str, method: str = "GET", body: str = "", headers: Option
             if len(raw) > _HTTP_MAX_TRANSFER_BYTES:
                 raise ValueError("网页响应超过 16 MiB 下载上限")
             declared_length = response.headers.get("Content-Length", "")
-            if not partial_note and str(declared_length).isdigit() and len(raw) < int(declared_length):
+            # HEAD 按协议不返回 body，Content-Length 是 GET 的预期长度，两者必然不符，
+            # 不做一致性校验（否则所有带该头的 HEAD 都会被误判为“部分响应”）。
+            if (method.upper() != "HEAD" and not partial_note and str(declared_length).isdigit()
+                    and len(raw) < int(declared_length)):
                 partial_note = "响应短于 Content-Length；仅保留已收到内容，不能据此判断网页无匹配"
             if partial_note and not allow_partial:
                 # Search engines must not silently treat an incomplete page as
@@ -783,7 +787,7 @@ def _http_request(url: str, method: str = "GET", body: str = "", headers: Option
     except URLError as exc:
         raise ValueError(_classify_url_error(exc, url)) from exc
     except TimeoutError as exc:
-        raise ValueError(f"请求超时: {url}") from exc
+        raise ValueError(f"[timeout] 请求超时：{url}；next_action=调大 timeout_seconds 或稍后重试") from exc
 
 
 def _pick_web_charset(content_type: str, raw: bytes, encoding: str) -> str:
@@ -877,8 +881,8 @@ def _fetch_url_pdf_result(response, raw, max_chars, offset, method):
 def _fetch_url_checked(url, mode, pattern, tag, max_chars, timeout_seconds,
                        encoding, method, body, headers, offset):
     mode = (mode or "text").lower()
-    if mode not in ("text", "html", "tag", "regex"):
-        raise ValueError("mode 仅支持 text/html/tag/regex")
+    if mode not in ("text", "html", "tag", "regex", "headers"):
+        raise ValueError("mode 仅支持 text/html/tag/regex/headers")
     if mode == "tag" and not (tag or "").strip():
         raise ValueError("mode=tag 时必须提供 tag 参数（示例：div、div#main、div.content）")
     if mode == "regex" and not (pattern or "").strip():
@@ -893,6 +897,10 @@ def _fetch_url_checked(url, mode, pattern, tag, max_chars, timeout_seconds,
     response = _http_request(
         url, method=method or "GET", body=body or "", headers=headers, timeout_seconds=timeout, allow_partial=True)
     final_url, status, content_type, raw = response
+    if mode == "headers":
+        # 响应头模式：对 HTML/二进制/PDF/错误响应一律只输出状态与响应头
+        # （HEAD 请求的主力模式；放在类型分流之前，不受 PDF/二进制限制）。
+        return _fetch_url_headers_result(response, raw)
     if _is_pdf_response(content_type, raw):
         if mode != "text":
             raise ValueError("PDF 仅支持 mode=text 逐页文本提取")
@@ -976,7 +984,10 @@ def _fetch_url_checked(url, mode, pattern, tag, max_chars, timeout_seconds,
         notes.append("目标标签未匹配或内容为空；可用 mode=html 核对真实标签与 id/class（不执行 JavaScript）")
     if mode == "regex" and not original_len:
         notes.append("正则没有匹配内容；匹配对象为原始响应文本，可用 mode=html 核对")
-    if mode == "text" and not original_len:
+    if method.upper() == "HEAD":
+        # HEAD 必然无正文：不套用 text 空正文的 JS/登录猜测，只指引 headers 模式
+        notes.append("HEAD 请求按协议无响应体；如需查看响应头请用 mode=headers")
+    elif mode == "text" and not original_len:
         notes.append(_empty_content_hint(html_text, status))
     if offset >= original_len and offset:
         notes.append("offset 已达到或超过提取文本末尾；没有后续内容")
@@ -1099,6 +1110,28 @@ def _is_binary_response(content_type: str) -> bool:
     if ct.startswith(_BINARY_CONTENT_PREFIXES) or ct in _BINARY_CONTENT_TYPES:
         return True
     return False
+
+
+def _fetch_url_headers_result(response, raw) -> str:
+    """headers 模式：只输出状态行与响应头，不做正文提取。"""
+    final_url, status, _content_type, _raw = response
+    headers = getattr(response, "headers", {}) or {}
+    header = (f"[fetch_url] mode=headers | HTTP {status} | {str(final_url)}\n"
+              f"[fetch_url] 响应头 {len(headers)} 个 | 原始 {len(raw)} 字节")
+    notes = []
+    if getattr(response, "partial_note", ""):
+        notes.append("部分响应：" + response.partial_note)
+    if status >= 400:
+        notes.append("HTTP 错误响应，不代表抓取成功")
+        if status in (403, 429):
+            notes.append(f"[blocked] HTTP {status} 疑似被站点拦截/限流；"
+                         "next_action=降低频率稍后重试或更换来源")
+        elif status == 404:
+            notes.append("[http_status] HTTP 404 页面不存在；next_action=核对 URL 拼写或用 web_search 找新地址")
+    if notes:
+        header += "\n[fetch_url] " + "；".join(notes)
+    body = "\n".join(f"{key}: {value}" for key, value in headers.items())
+    return header + ("\n" + body if body else "")
 
 
 def _fetch_url_binary_result(response, raw, method, mode):
@@ -1290,7 +1323,9 @@ def _web_click_impl(url, link_id, max_chars=8000, offset=0, max_links=20, timeou
     values = {"url": url, "link_id": link_id, "max_chars": max_chars,
               "offset": offset, "max_links": max_links, "timeout_seconds": timeout_seconds}
     string_arg(values, "url", required=True, max_length=8192)
-    index = int_arg(values, "link_id", None, minimum=1, maximum=50)
+    # 范围上限不在 schema 里卡（pydantic 越界报错不友好）：整数与下限在此校验，
+    # 上限在读出实际链接数后用“当前页面共 N 个”口径提示（见下文），与“编号不存在”同口径。
+    index = int_arg(values, "link_id", None, minimum=1)
     limit = int_arg(values, "max_chars", 8000, maximum=100000)
     start = int_arg(values, "offset", 0)
     link_limit = int_arg(values, "max_links", 20, minimum=0, maximum=50)
@@ -1586,6 +1621,31 @@ def _query_cjk_runs(query: str) -> list:
     text = re.sub(r"\bsite:[^\s]+", " ", str(query or ""), flags=re.IGNORECASE)
     runs = [run for run in re.findall(r"[\u4e00-\u9fff]+", text) if len(run) >= 2]
     return sorted(set(runs), key=len, reverse=True)
+
+
+def _query_term_count(query: str) -> int:
+    """查询词数粗估：空白分词；中文连续片段按每 3 字折 1 词（无分词词典时的启发值）。"""
+    text = re.sub(r"\bsite:[^\s]+", " ", str(query or ""), flags=re.IGNORECASE)
+    count = 0
+    for token in text.split():
+        cjk = sum(1 for ch in token if "\u4e00" <= ch <= "\u9fff")
+        count += max(1, (cjk + 2) // 3) if cjk else 1
+    return count
+
+
+def _long_query_hint(query: str, strong_count: int, total_count: int) -> str:
+    """长查询疑似被搜索引擎拆词泛化时的诊断提示；不满足条件返回空串。
+
+    只提示、不自动精简重试：重试会翻倍搜索成本与耗时，且返回结果与用户
+    原查询不再对应；服务端是纯标准库、无中文分词，自动精简启发式不可靠。
+    """
+    if total_count <= 0:
+        return ""
+    terms = _query_term_count(query)
+    if terms >= 6 and strong_count / total_count < 0.3:
+        return (f"查询词较多（约 {terms} 个）且强相关占比偏低（{strong_count}/{total_count}），"
+                "疑似搜索引擎拆词泛化；建议精简为 2–4 个核心词后重试")
+    return ""
 
 
 def _cjk_overlap_len(query: str, text: str) -> int:
@@ -2457,6 +2517,9 @@ def _web_search_checked(query, limit, engine):
             diagnostics.append(
                 f"强相关 {len(strong)} 条，另有 {len(weak)} 条弱相关（只部分命中查询词，"
                 "标题已标注 [弱相关]）；判断相关性时请看摘要，必要时改写关键词或用 site: 限定来源")
+            hint = _long_query_hint(query, len(strong), len(strong) + len(weak))
+            if hint:
+                diagnostics.append(hint)
     else:
         # 一条强相关都没有：与其返回空结果让调用方无法判断「没结果」还是「解析失败」，
         # 不如把弱相关候选交出去并明确标注，由模型决定是否采信。
@@ -2465,6 +2528,9 @@ def _web_search_checked(query, limit, engine):
             diagnostics.append(
                 "未找到强相关结果：以下候选只部分命中查询词，很可能是泛化结果"
                 "（搜索引擎把长查询拆成了泛化词），请务必核验后再引用")
+            hint = _long_query_hint(query, 0, len(weak))
+            if hint:
+                diagnostics.append(hint)
         else:
             diagnostics.append("候选结果与查询无明显词面重叠，已全部丢弃；不能据此推断网页不存在")
     shown = results[:limit]
@@ -2504,7 +2570,7 @@ def _web_search_checked(query, limit, engine):
 @web_mcp_server.tool()
 async def fetch_url(
     url: Annotated[str, Field(min_length=1, max_length=8192, description="完整 HTTP(S) 地址")],
-    mode: Literal["text", "html", "tag", "regex"] = "text",
+    mode: Literal["text", "html", "tag", "regex", "headers"] = "text",
     pattern: Annotated[str, Field(max_length=8192, description="regex 模式的原始响应正则，可用 (?s) 跨行")] = "",
     tag: Annotated[str, Field(max_length=4096, description="tag 模式：div、div#id、div.class，逗号分隔最多 20 个")] = "",
     max_chars: Annotated[int, Field(strict=True, ge=0, le=100000, description="正文字符预算，默认 8000；最少返回预算 200，0 使用默认")] = _FETCH_URL_DEFAULT_CHARS,
@@ -2515,7 +2581,7 @@ async def fetch_url(
     headers: Annotated[Optional[dict[str, str]], Field(max_length=64, description="附加请求头字符串键值对象")] = None,
     offset: Annotated[int, Field(strict=True, ge=0, description="GET/HEAD 文本字符偏移；按 next_offset 续读，每次重新请求")] = 0,
 ) -> str:
-    '抓取网页或 HTTP 接口，不执行 JavaScript。text 提取正文，html 返回原文，tag 简单选择器，regex 匹配原始响应。首行回显 mode= 与命中量；二进制内容、登录墙重定向、反爬验证页会明确标注。按 next_offset 续读仅支持 GET/HEAD；4xx/5xx 或部分响应会明确标记，不能当作完整成功结果。'
+    '抓取网页或 HTTP 接口，不执行 JavaScript。text 提取正文，html 返回原文，tag 简单选择器，regex 匹配原始响应，headers 只输出状态与响应头（HEAD 请求用此模式）。首行回显 mode= 与命中量；二进制内容、登录墙重定向、反爬验证页会明确标注。按 next_offset 续读仅支持 GET/HEAD；4xx/5xx 或部分响应会明确标记，不能当作完整成功结果。'
     return await asyncio.to_thread(
         _fetch_url_impl, url, mode, pattern, tag, max_chars, timeout_seconds,
         encoding, method, body, headers, offset)
@@ -2540,7 +2606,7 @@ async def web_open(
 @web_mcp_server.tool()
 async def web_click(
     url: Annotated[str, Field(min_length=1, max_length=8192, description="之前 web_open 的页面 URL")],
-    link_id: Annotated[int, Field(strict=True, ge=1, le=50, description="web_open 显示的 1-based 链接编号")],
+    link_id: Annotated[int, Field(strict=True, description="web_open 显示的 1-based 链接编号（有效范围以来源页实际链接数为准，越界会明确提示）")],
     max_chars: Annotated[int, Field(strict=True, ge=0, le=100000, description="目标页正文字符数，默认 8000")] = _FETCH_URL_DEFAULT_CHARS,
     offset: Annotated[int, Field(strict=True, ge=0, description="目标页续读偏移")] = 0,
     max_links: Annotated[int, Field(strict=True, ge=0, le=50, description="目标页同时返回的可跟进链接数，默认 20")] = 20,
