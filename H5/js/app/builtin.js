@@ -623,7 +623,7 @@
         askModal.classList.remove("hidden");
         askModal.setAttribute("aria-hidden", "false");
     }
-    function closeAskModal() {
+    function closeAskModal(skipFlush) {
         // 先存草稿（作答/补充/附件随草稿转移，重开恢复；确认发送后由发送路径丢弃）
         snapshotAskDraft();
         askQuestions._askDisposed = true;
@@ -635,6 +635,10 @@
         askModal.setAttribute("aria-hidden", "true");
         state.pendingAskQuestions = null;
         state.pendingAskBlock = null;
+        // 放弃回答即解除队列抑制：补一次派发（提交路径传 true 跳过——回答优先发出，其收尾会链式派发）。
+        if (!skipFlush && App.flushPendingMessages) {
+            setTimeout(function () { App.flushPendingMessages(); }, 0);
+        }
     }
     // 覆盖式重答：移除提问卡片之后的所有轮次节点（旧回答气泡与模型回复），
     // 与后端 truncate_rounds_for_reanswer 的 JSONL 截断保持一一对应
@@ -712,12 +716,13 @@
         const sourceBlock = state.pendingAskBlock;
         const media = askMediaList().slice();
         const docs = askDocsList().slice();
-        closeAskModal();
+        closeAskModal(true);
         submitAskAnswer(text, sourceBlock, media, docs, questions);
     }
     askSubmit.addEventListener("click", handleAskSubmit);
-    $("#askModalClose").addEventListener("click", closeAskModal);
-    $("#askModalBackdrop").addEventListener("click", closeAskModal);
+    // 包一层再调：直接传 closeAskModal 会把点击事件对象误作 skipFlush 参数。
+    $("#askModalClose").addEventListener("click", function () { closeAskModal(); });
+    $("#askModalBackdrop").addEventListener("click", function () { closeAskModal(); });
     // 回答提交编排（ask_user 卡片）：按提问卡片所处对话位置自动分流——
     // - 提问是最新轮次（其后无任何轮次）：回答按普通新轮追加，无需历史插入；
     // - 提问之后已有回答轮：三选确认——「更新该回答轮」（替换旧回答轮，即

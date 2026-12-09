@@ -777,6 +777,13 @@ html:not([data-theme="dark"]) #voiceBtn.is-recording {
       cursor: pointer;
     }
 
+    // 待回答提问抑制自动派发时的原因提示（小灰字，不占按钮行）
+    .pending-outbox-hint {
+      padding: 2px 10px;
+      color: var(--text-tertiary);
+      font-size: 11px;
+    }
+
     .pending-outbox-send {
       flex-shrink: 0;
       padding: 3px 12px;

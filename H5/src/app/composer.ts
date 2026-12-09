@@ -266,6 +266,10 @@
       composer.classList.remove("has-outbox");
       return;
     }
+    // 待回答提问抑制自动派发时给出原因，否则队列静默不动像卡住。
+    if (rows.length && state.pendingAskQuestions) {
+      pendingOutbox.appendChild(el("div", "pending-outbox-hint", "模型在等你回答，暂存消息暂停自动发送（回答/关闭提问后自动发送，也可手动点发送）"));
+    }
     rows.forEach(function(row: any) {
       const item = el("div", "pending-outbox-item");
       item.appendChild(el("span", "pending-outbox-badge", row.label));

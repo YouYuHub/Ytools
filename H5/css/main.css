@@ -5606,6 +5606,11 @@ html:not([data-theme=dark]) #voiceBtn.is-recording {
   object-fit: cover;
   cursor: pointer;
 }
+.pending-outbox .pending-outbox-item .pending-outbox-hint {
+  padding: 2px 10px;
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
 .pending-outbox .pending-outbox-item .pending-outbox-send {
   flex-shrink: 0;
   padding: 3px 12px;
