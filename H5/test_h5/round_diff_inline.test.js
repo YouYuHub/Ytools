@@ -306,3 +306,27 @@ test('用户消息改动按钮点击优先定位轮底块', () => {
   assert.deepEqual(h.located, ['3']);
   assert.deepEqual(h.opened, []);
 });
+
+test('闭包/属性分裂自愈：data-round被串改的块重建而非复用', async () => {
+  const h = harness();
+  await h.tick(); await h.tick();
+  const b1 = h.block(1);
+  assert.ok(b1);
+  // 模拟历史回放打标串改：闭包仍是轮1，属性被改成轮3
+  b1.setAttribute('data-round', '3');
+  h.window.App.roundDiff.syncBlocks();
+  await h.tick();
+  // 旧块被移除，第1轮重建新块（闭包与属性一致）
+  assert.equal(b1.isConnected, false);
+  const fresh = h.block(1);
+  assert.ok(fresh && fresh !== b1);
+  assert.equal(fresh._roundDiffRound, '1');
+  h.expand(1);
+  await h.tick(); await h.tick();
+  assert.deepEqual(h.calls.diff, [['s1', 1]], '重建块展开应请求正确轮号');
+});
+
+test('历史回放打标跳过汇总块（源码约定）', () => {
+  const src = fs.readFileSync(path.join(__dirname, '../src/app/messages_history.ts'), 'utf8');
+  assert.match(src, /contains\("round-diff-inline"\)\) continue/);
+});

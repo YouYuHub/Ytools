@@ -52,3 +52,23 @@ assert.equal(first.tagName.toLowerCase(),'svg');
 assert.ok(first.classList.contains('diff-chevron'));
 });
 });
+
+test('超千行整块跳过 Prism 高亮（防主线程卡顿），行号着色不变',t=>{
+const w=setup(t),api=w.App.messageDiff;
+let calls=0;
+w.Prism={languages:{python:{}},util:{encode:x=>x},Token:{stringify:()=>'HIGHLIGHTED'},
+tokenize:(text)=>{calls++;return [text];}};
+const body=Array.from({length:1200},(_,i)=>' print('+i+')').join('\n');
+const view=api.buildDiffView({diff:'--- a/x.py\n+++ b/x.py\n@@ -1,1200 +1,1200 @@\n'+body,lines_added:0,lines_removed:0});
+assert.equal(calls,0,'超阈值不应调用 Prism');
+assert.equal(view.querySelectorAll('.diff-line').length,1203);
+assert.equal(view.querySelectorAll('.is-ctx').length,1200);
+assert.equal(view.innerHTML.indexOf('HIGHLIGHTED'),-1);
+});
+
+test('快照缺失条目显示缺失文案（保展开前后文件数一致）',t=>{
+const w=setup(t),api=w.App.messageDiff;
+const view=api.buildDiffView({files:[
+{key:'a',display_path:'a.py',action:'update',lines_added:0,lines_removed:0,diff:'',diff_skipped:'missing'}]});
+assert.match(view.textContent,/快照缺失/);
+});

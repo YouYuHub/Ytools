@@ -1165,3 +1165,95 @@ def test_rounds_index_version_upgrade_rebuilds(workdir):
     rebuilt = json.loads(rounds_path.read_text(encoding="utf-8"))
     assert rebuilt.get("version") == store._ROUNDS_INDEX_VERSION
     assert store.file_key(str(tmp)) not in rebuilt["by_key"]
+
+
+def test_round_span_single_pass_matches_legacy_semantics():
+    """_round_span 单遍定位与旧双推导语义等价（含 v0 基线恒候选、baseline 角色排除）。"""
+    versions = [
+        {"v": 0, "round": 1, "role": "baseline", "hash": "h0"},
+        {"v": 1, "round": 1, "role": "tool", "hash": "h1"},
+        {"v": 2, "round": 1, "role": "tool", "hash": "h2"},
+        {"v": 3, "round": 2, "role": "tool", "hash": "h3"},
+        {"v": 4, "round": 3, "role": "baseline", "hash": "h4"},
+        {"v": 5, "round": 3, "role": "tool", "hash": "h5"},
+    ]
+    start, in_round = store._round_span(versions, 1)
+    assert start["v"] == 0  # v0 恒纳入起点候选
+    assert [v["v"] for v in in_round] == [1, 2]
+    start, in_round = store._round_span(versions, 2)
+    assert start["v"] == 2
+    assert [v["v"] for v in in_round] == [3]
+    start, in_round = store._round_span(versions, 3)
+    assert start["v"] == 3
+    assert [v["v"] for v in in_round] == [5]  # baseline 角色排除
+    start, in_round = store._round_span(versions, 9)
+    assert start["v"] == 5 and in_round == []
+
+
+def test_round_file_entry_matches_round_file_diff(workdir):
+    """拆分后的定位+计算组合与旧 _round_file_diff 结果一致。"""
+    target = workdir["target"]
+    _record(target, "a = 1\n", "a = 10\n", rnd=1)
+    _record(target, "a = 10\n", "a = 10\nb = 2\n", rnd=2)
+    key = store.file_key(str(target))
+    meta = store._load_meta(SESSION, key)
+    for wanted in (1, 2):
+        start_v, in_round = store._round_span(meta["versions"], wanted)
+        assert in_round, f"round {wanted} 应有本轮版本"
+        via_split = store._round_file_entry(meta, key, start_v, in_round[-1], in_round)
+        via_legacy = store._round_file_diff(meta, key, wanted)
+        assert via_split == via_legacy
+
+
+def test_round_diff_cache_not_poisoned_by_later_write(workdir):
+    """写入新版本后再次 round_diff 拿到新数据（旧缓存不污染；store 前指纹验证）。"""
+    proj = workdir["target"].parent
+    a_file = proj / "a.py"
+    _record(a_file, "", "a = 1\n", rnd=1)
+    first = store.round_diff(SESSION, 1)
+    assert first["stats"]["added"] == 1
+    _record(a_file, "a = 1\n", "a = 1\na = 2\n", rnd=1)
+    second = store.round_diff(SESSION, 1)
+    assert second["stats"]["added"] == 2
+    assert second is not first
+    # 无新写入时命中缓存（同一对象）
+    third = store.round_diff(SESSION, 1)
+    assert third is second
+
+
+def test_round_diff_snapshot_missing_keeps_entry(workdir):
+    """快照缺失/损坏不再静默丢条目：返回 missing 占位，保展开前后文件数一致。"""
+    proj = workdir["target"].parent
+    a_file = proj / "a.py"
+    _record(a_file, "", "a = 1\n", rnd=1)
+    key = store.file_key(str(a_file))
+    # 删掉 v1 快照模拟缺失
+    snap = store._root_dir(SESSION) / key / "g0" / "v001.txt"
+    assert snap.exists()
+    snap.unlink()
+    store._round_diff_cache.clear()
+    result = store.round_diff(SESSION, 1)
+    assert len(result["files"]) == 1
+    entry = result["files"][0]
+    assert entry["diff_skipped"] == "missing"
+    assert entry["to_v"] == 1
+    assert result["stats"] == {"files": 1, "added": 0, "removed": 0}
+
+
+def test_round_diff_stale_index_keeps_entry(workdir):
+    """索引记了触碰但 meta 无本轮版本（索引脏）：占位保数量一致。"""
+    proj = workdir["target"].parent
+    a_file = proj / "a.py"
+    _record(a_file, "", "a = 1\n", rnd=1)
+    key = store.file_key(str(a_file))
+    # 人为把 meta 版本改到第 2 轮，但索引仍记第 1 轮有触碰
+    meta_path = store._root_dir(SESSION) / key / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    for v in meta["versions"]:
+        if v.get("round") == 1 and v.get("role") != "baseline":
+            v["round"] = 2
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    store._round_diff_cache.clear()
+    result = store.round_diff(SESSION, 1)
+    assert len(result["files"]) == 1
+    assert result["files"][0]["diff_skipped"] == "missing"

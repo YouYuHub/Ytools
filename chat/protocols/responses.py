@@ -59,7 +59,7 @@ def parameters(request, config, stream):
         function = copy.deepcopy(function)
         if function.get("name") == "read_media":
             function["description"] = ("读取图片或视频：本地路径、HTTP(S) 直链或 media:// 引用。每轮一次、"
-                                       "最多 5 个来源；视频转为关键帧拼图（单图）查看，start_time/end_time "
+                                       "最多 6 个来源；视频转为关键帧拼图（单图）查看，start_time/end_time "
                                        "可选区间；GIF 仅读首帧。不支持音频；图片仅供下一次模型请求。")
         tools.append({"type": "function", "name": function["name"],
                       "description": function.get("description") or "",

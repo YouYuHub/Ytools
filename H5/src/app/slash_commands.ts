@@ -137,7 +137,7 @@
       run: function () { App.startNewChat(); } },
     { id: "workdir", title: "工作路径", description: "编辑当前会话或新会话的工作目录", aliases: ["目录", "路径", "cwd"], icon: "folder",
       run: function () { App.startWorkDirEdit(); } },
-    { id: "archives", title: "归档会话", description: "浏览、搜索与管理已归档会话", aliases: ["归档", "archive"], icon: "folder",
+    { id: "archives", title: "搜索归档", description: "浏览、搜索与管理已归档会话", aliases: ["归档", "archive"], icon: "folder",
       run: function () { App.archives.open(); } },
     { id: "theme", title: "主题", description: "打开主题选择弹窗", aliases: ["外观", "颜色"], icon: "theme",
       run: function () { App.openThemePicker(); } },
@@ -153,11 +153,18 @@
         const button: any = document.getElementById("terminalJobsBtn");
         return button && !button.classList.contains("hidden") ? "" : "当前没有后台终端任务";
       }, run: function () { App.terminalJobs.open(); } },
-    { id: "changes", title: "文件变更", description: "查看当前会话修改的文件", aliases: ["文件", "差异", "diff"], icon: "changes",
+    { id: "changes", title: "文件变更", description: "滚动到最后一轮并展开文件变更", aliases: ["文件", "差异", "diff"], icon: "changes",
       disabledReason: function () {
         const button: any = document.getElementById("fileChangesBtn");
         return button && !button.classList.contains("hidden") ? "" : "当前没有文件变更";
-      }, run: function () { App.fileHistory.togglePanel(); } },
+      }, run: function () {
+        // 优先定位最后一轮轮底块并展开；无轮次块时回退累计面板
+        const blocks: any = document.querySelectorAll(".round-diff-inline[data-round]");
+        const last = blocks && blocks.length ? blocks[blocks.length - 1] : null;
+        const round = last && last.getAttribute ? last.getAttribute("data-round") : null;
+        if (round && App.roundDiff && App.roundDiff.locate) App.roundDiff.locate(round);
+        else if (App.fileHistory) App.fileHistory.togglePanel();
+      } },
     { id: "voice", title: "语音输入", description: "开始语音听写", aliases: ["麦克风", "听写"], icon: "voice",
       disabledReason: function () { return App.voiceBtn.classList.contains("hidden") ? "生成或压缩期间不可用" : ""; },
       run: function () { App.voiceBtn.click(); } },
@@ -275,7 +282,11 @@
         const index = rows.findIndex(function (row: any) { return row.button === button; });
         if (!button.disabled) setActive(index);
       });
-      button.addEventListener("click", function () { execute(command); });
+      button.addEventListener("click", function (e: any) {
+        // 阻断冒泡：否则 run() 打开的面板会被 document 外部点击处理器立即关掉（开完即关）
+        if (e && e.stopPropagation) e.stopPropagation();
+        execute(command);
+      });
       list.appendChild(button);
       rows.push({ button: button, command: command });
     });

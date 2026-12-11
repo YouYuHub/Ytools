@@ -454,6 +454,11 @@
                 for (let k = before; k < chatInner.childNodes.length; k += 1) {
                     const node = chatInner.childNodes[k];
                     if (node.nodeType === 1) {
+                        // 轮底汇总块是派生视图：自带 data-round 且 toggle 闭包绑定建块轮号。
+                        // 渲染期间 updateButtons 会触发 syncBlocks 建块，若在此被打上当前
+                        // 记录轮号，闭包与属性分裂（展开请求旧轮/渲染错位，刷新后必现）。
+                        if (node.classList && node.classList.contains("round-diff-inline"))
+                            continue;
                         if (Number.isInteger(recordOffset))
                             node.setAttribute("data-history-index", String(recordOffset + rendered + i));
                         if (rec.round != null)

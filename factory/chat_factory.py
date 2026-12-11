@@ -2565,7 +2565,7 @@ async def _run_chat_generation(
                                 f"{read_media_calls_seen} 个已被跳过：同一轮只允许执行 1 个"
                                 " read_media（多个媒体部件并发注入会导致供应商请求报错）。"
                                 "请把要读的多个来源合并到一次调用的 references 列表里"
-                                "（最多 5 个），或改为分多轮逐个读取。"
+                                "（最多 6 个），或改为分多轮逐个读取。"
                             ),
                             "duplicate_call": True,
                             "read_media_calls_in_round": read_media_calls_total,
@@ -2609,7 +2609,7 @@ async def _run_chat_generation(
                             for item in loaded_meta
                             if item.get("reference")
                         ])
-                        # 同一回复只执行一次 read_media，单次至多 5 个来源。
+                        # 同一回复只执行一次 read_media，单次至多 6 个来源。
                     builtin_results.append({
                         "index": idx,
                         "tool_call": tc,

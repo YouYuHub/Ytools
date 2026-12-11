@@ -1135,12 +1135,14 @@ const api_url = (typeof location !== "undefined" && /^https?:$/.test(location.pr
         return request("/file_diff/change_diff?session_id=" + encodeURIComponent(sessionId || "default")
             + "&key=" + encodeURIComponent(key) + "&v=" + encodeURIComponent(v));
     }
+    // priority: high（Chrome 重要性提示）：刷新后请求洪峰期同源连接占满时，
+    // 用户主动展开的 diff 请求优先，减少“刷新后第一次点击转圈久”。其他浏览器忽略。
     function fileRoundsTouched(sessionId) {
-        return request("/file_diff/rounds_touched?session_id=" + encodeURIComponent(sessionId || "default"), { timeoutMs: 30000 });
+        return request("/file_diff/rounds_touched?session_id=" + encodeURIComponent(sessionId || "default"), { timeoutMs: 30000, priority: "high" });
     }
     function fileRoundDiff(sessionId, round) {
         return request("/file_diff/round_diff?session_id=" + encodeURIComponent(sessionId || "default")
-            + "&round=" + encodeURIComponent(round), { timeoutMs: 30000 });
+            + "&round=" + encodeURIComponent(round), { timeoutMs: 30000, priority: "high" });
     }
     function fileFullView(sessionId, key) {
         return request("/file_diff/full_view?session_id=" + encodeURIComponent(sessionId || "default")

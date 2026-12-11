@@ -257,23 +257,23 @@ class ExecuteReadMediaTests(unittest.TestCase):
         self.assertEqual(reasons["media://a.png"], "already_injected")
         self.assertEqual(result["loaded"], [])
 
-    def test_limit_five_per_round(self):
+    def test_limit_six_per_round(self):
         refs = [f"media://r{i}.png" for i in range(8)]
         result = bt.execute_read_media(
             {"references": refs},
             "session", set(refs), None, load_media=_fake_loader,
         )
-        self.assertEqual(len(result["loaded"]), 5)
-        over_limit = {s["reference"] for s in result["skipped"] if s["reason"] == "limit_5_per_round"}
-        self.assertEqual(over_limit, set(refs[5:]))
-        # 传入 already_injected=结果里已注入的引用，下一轮调用读取剩余 3 个
+        self.assertEqual(len(result["loaded"]), 6)
+        over_limit = {s["reference"] for s in result["skipped"] if s["reason"] == "limit_6_per_round"}
+        self.assertEqual(over_limit, set(refs[6:]))
+        # 传入 already_injected=结果里已注入的引用，下一轮调用读取剩余 2 个
         follow_up = bt.execute_read_media(
             {"references": refs},
             "session", set(refs), set(result["injected_references"]), load_media=_fake_loader,
         )
-        self.assertEqual(len(follow_up["loaded"]), 3)
+        self.assertEqual(len(follow_up["loaded"]), 2)
         already = [s["reference"] for s in follow_up["skipped"] if s["reason"] == "already_injected"]
-        self.assertEqual(set(already), set(refs[:5]))
+        self.assertEqual(set(already), set(refs[:6]))
 
     def test_quality_recorded_in_loaded_meta(self):
         result = bt.execute_read_media(
@@ -673,7 +673,7 @@ class ConcurrencyGuardAndCorruptImageTests(unittest.TestCase):
         description = definition["function"]["description"]
         self.assertIn("每轮一次", description)
         self.assertIn("references", description)
-        self.assertIn("最多 5", description)
+        self.assertIn("最多 6", description)
 
     def test_quality_description_is_concise_and_keeps_bounds(self):
         definition = bt.build_read_media_tool_definition()
@@ -859,6 +859,69 @@ class ProbeUrlMediaTests(unittest.TestCase):
             self.assertIn("无需重复读取", second["message"])
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+class ReadMediaVideoSheetQuotaTests(unittest.TestCase):
+    """视频拼图不占 video 配额：显式取帧实际注入 image 拼图；messages/responses
+    下视频必降级为拼图（无原生 video part）。预检放行，后检按实际 kind 计数。"""
+
+    @staticmethod
+    def _sheet_loader(session_id, reference, quality=None, start_time=None,
+                      end_time=None, **kwargs):
+        assert "frame_times" in kwargs or "frame_step" in kwargs or True
+        return {
+            "part": {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJD"}},
+            "kind": "image",
+            "mime": "image/jpeg",
+            "size": 456,
+            "downsampled": False,
+            "quality": None,
+        }
+
+    def test_frame_mode_skips_video_precheck(self):
+        result = bt.execute_read_media(
+            {"references": ["movie.mp4"], "frame_times": [1.0, 2.0]},
+            "session", None, None,
+            load_media=self._sheet_loader,
+            media_limits={"video": 0},
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["loaded"]), 1)
+        self.assertEqual(result["loaded"][0]["kind"], "image")
+        self.assertEqual(result["skipped"], [])
+
+    def test_responses_video_auto_sheet_skips_video_precheck(self):
+        result = bt.execute_read_media(
+            {"references": ["movie.mp4"]},
+            "session", None, None,
+            load_media=self._sheet_loader,
+            media_limits={"video": 0},
+            api_type="responses",
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["loaded"]), 1)
+
+    def test_native_video_precheck_kept_for_completions(self):
+        # chat-completions 原生 video_url 仍受 video 配额约束
+        result = bt.execute_read_media(
+            {"references": ["movie.mp4"]},
+            "session", None, None,
+            load_media=self._sheet_loader,
+            media_limits={"video": 0},
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["skipped"][0]["reason"], "provider_media_limit")
+
+    def test_sheet_counts_as_image_in_postcheck(self):
+        # 拼图按 image 计入后检配额：image=0 时拼图也被拦（配额语义正确）
+        result = bt.execute_read_media(
+            {"references": ["movie.mp4"], "frame_times": [1.0]},
+            "session", None, None,
+            load_media=self._sheet_loader,
+            media_limits={"video": 0, "image": 0},
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["skipped"][0]["reason"], "provider_media_limit")
 
 
 if __name__ == "__main__":

@@ -558,10 +558,7 @@ def _round_versions_fingerprint(metas: list[dict[str, Any]], wanted: int) -> int
     """
     parts: list[str] = []
     for meta in metas:
-        versions = meta.get("versions") or []
-        in_round = [v for v in versions if _round_of(v) == wanted and v.get("role") != "baseline"]
-        before = [v for v in versions if _round_of(v) < wanted or v.get("v") == 0]
-        start_v = before[-1] if before else None
+        start_v, in_round = _round_span(meta.get("versions") or [], wanted)
         end_v = in_round[-1] if in_round else None
         for item in (start_v, end_v):
             if item is None:
@@ -1225,31 +1222,22 @@ def _round_of(version: dict[str, Any]) -> int:
         return 0
 
 
-_EMPTY_HASH = hashlib.sha256(b"").hexdigest()[:16]
+def _round_span(versions: list[dict[str, Any]], wanted: int) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """单遍定位本轮起止版本：返回 (轮初版本, 本轮非基线版本列表)。
 
-
-def _version_exists(version: dict[str, Any] | None) -> bool:
-    """该版本对应的文件是否存在（exists 字段优先，缺失时按内容哈希判空）。"""
-    if version is None:
-        return False
-    return bool(version.get("exists", version.get("hash") != _EMPTY_HASH))
-
-
-def _round_net_effect(start_v: dict[str, Any] | None, end_v: dict[str, Any]) -> str:
-    """本轮净效果（仅看轮初/轮末版本，不读快照）：
-
-    - transient：本轮前不存在、本轮后也不存在（新建又删除的临时文件）→ 剔除；
-    - unchanged：本轮前已存在、改完又改回（内容与存在状态同轮初）→ 保留，标 unchanged；
-    - changed：有净内容/存在状态变化 → 需读快照算 diff。
+    与旧“两次列表推导”语义等价（versions 按 v 递增，取最后一个即 before[-1]）：
+    - v0 恒为 gen0 基线（首触前快照）：其 round 记的是首触轮次，但它是首触轮的
+      正确起点，故恒纳入起点候选（只在无其他候选时被选中，不影响后续轮次）。
     """
-    old_exists = _version_exists(start_v)
-    new_exists = _version_exists(end_v)
-    if not old_exists and not new_exists:
-        return "transient"
-    if (start_v is not None and old_exists and new_exists
-            and start_v.get("hash") == end_v.get("hash")):
-        return "unchanged"
-    return "changed"
+    start_v: dict[str, Any] | None = None
+    in_round: list[dict[str, Any]] = []
+    for item in versions:
+        r = _round_of(item)
+        if r == wanted and item.get("role") != "baseline":
+            in_round.append(item)
+        elif r < wanted or item.get("v") == 0:
+            start_v = item
+    return start_v, in_round
 
 
 _EMPTY_HASH = hashlib.sha256(b"").hexdigest()[:16]
@@ -1563,6 +1551,9 @@ def round_diff(session_id: str, round_number: int) -> dict[str, Any]:
     difflib；同（根目录，轮次，触碰数，版本内容指纹）命中内存缓存直接返回。
     指纹基于本轮相关版本的 内容哈希/存在状态（disk_stat 触碰只刷 mtime 不改
     版本内容 → 不再误失效；任何真实写入/导入/删链改变版本集合 → 必失配重算）。
+    快照读取与 difflib 在会话锁外执行：读计算不再阻塞模型写链，写链也不再
+    阻塞读计算（快照不可变，锁外读与锁内定位一致；存入缓存前二次验证指纹，
+    失配则放弃存储，防旧结果覆盖新缓存）。
     """
     try:
         wanted = int(round_number)
@@ -1592,14 +1583,35 @@ def round_diff(session_id: str, round_number: int) -> dict[str, Any]:
         cached = _round_diff_cached(root, wanted, changes, fingerprint)
         if cached is not None:
             return cached
-        files: list[dict[str, Any]] = []
+        # 锁内只做轻量定位（单遍扫 versions，不读快照、不算 diff）
+        jobs: list[tuple] = []
         for meta in metas:
-            entry = _round_file_diff(meta, meta["key"], wanted)
-            if entry is not None:
-                files.append(entry)
-        result = _round_diff_result(wanted, files)
-        _round_diff_store(root, wanted, changes, fingerprint, result)
-        return result
+            start_v, in_round = _round_span(meta.get("versions") or [], wanted)
+            if in_round:
+                jobs.append((meta, meta["key"], start_v, in_round[-1], in_round))
+            else:
+                # 索引记了触碰但 meta 无本轮版本（索引脏/链被清理）：占位保数量一致
+                jobs.append((meta, meta["key"], start_v, None, []))
+    # 锁外计算：读快照 + difflib（快照不可变，与锁内定位一致）
+    files: list[dict[str, Any]] = []
+    for meta, key, start_v, end_v, in_round in jobs:
+        entry = _round_file_entry(meta, key, start_v, end_v, in_round)
+        if entry is not None:
+            files.append(entry)
+    result = _round_diff_result(wanted, files)
+    # 存入前二次验证指纹：计算期间若有新写入，放弃存储（防旧结果覆盖新缓存）
+    with _session_lock(session_id):
+        by_key = _rounds_index(session_id)
+        if by_key is not None:
+            keys = _round_keys_safe(by_key, wanted)
+            metas = []
+            for key in keys:
+                meta = _load_meta(session_id, key)
+                if meta is not None:
+                    metas.append(meta)
+            if _round_versions_fingerprint(metas, wanted) == fingerprint:
+                _round_diff_store(root, wanted, changes, fingerprint, result)
+    return result
 
 
 def _round_keys_safe(by_key: dict[str, Any], wanted: int) -> list[str]:
@@ -1629,19 +1641,43 @@ def _round_key_changes(by_key: dict[str, Any], key: str, wanted: int) -> int:
 
 
 def _round_file_diff(meta: dict[str, Any], key: str, wanted: int) -> dict[str, Any] | None:
-    """单个文件本轮净 diff 条目；本轮未触碰/快照缺失返回 None（调用方跳过）。"""
-    versions = meta.get("versions") or []
-    in_round = [item for item in versions
-                if _round_of(item) == wanted and item.get("role") != "baseline"]
+    """单个文件本轮净 diff 条目；本轮未触碰返回 None（调用方跳过）。"""
+    start_v, in_round = _round_span(meta.get("versions") or [], wanted)
     if not in_round:
         return None
-    before = [item for item in versions
-              if _round_of(item) < wanted or item.get("v") == 0]
-    # v0 恒为 gen0 基线（首触前快照）：其 round 记的是首触轮次，
-    # 但它是首触轮的正确起点，故恒纳入候选（排首位，只在无其他
-    # 候选时被选中，不影响后续轮次）。
-    start_v = before[-1] if before else None
-    end_v = in_round[-1]
+    return _round_file_entry(meta, key, start_v, in_round[-1], in_round)
+
+
+def _round_missing_entry(meta: dict[str, Any], key: str, start_v: dict[str, Any] | None,
+                         end_v: dict[str, Any] | None, in_round: list[dict[str, Any]]) -> dict[str, Any]:
+    """快照缺失/索引脏的占位条目：保“展开前后文件数一致”，前端显缺失文案。"""
+    display = meta.get("display_path") or key
+    return {
+        "key": key,
+        "display_path": display,
+        "path": meta.get("path", display),
+        "action": "update",
+        "from_v": start_v["v"] if start_v is not None else None,
+        "to_v": end_v["v"] if end_v is not None else None,
+        "versions": [item["v"] for item in in_round],
+        "diff": "",
+        "lines_added": 0,
+        "lines_removed": 0,
+        "diff_truncated": False,
+        "diff_skipped": "missing",
+    }
+
+
+def _round_file_entry(meta: dict[str, Any], key: str, start_v: dict[str, Any] | None,
+                      end_v: dict[str, Any] | None, in_round: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """由已定位的起止版本计算净 diff 条目（纯计算，不读索引；可在会话锁外调用）。
+
+    快照不可变（版本链 append-only）：锁外读取与锁内定位到的版本一致。
+    快照缺失/损坏、或索引记了触碰但 meta 无本轮版本（end_v 为 None）时返回
+    missing 占位条目（保展开前后文件数一致），只在 transient 时返回 None。
+    """
+    if end_v is None:
+        return _round_missing_entry(meta, key, start_v, None, in_round)
     display = meta.get("display_path") or key
     effect = _round_net_effect(start_v, end_v)
     if effect == "transient":
@@ -1667,7 +1703,8 @@ def _round_file_diff(meta: dict[str, Any], key: str, wanted: int) -> dict[str, A
         old_text = _read_version(meta, start_v) if start_v is not None else ""
         new_text = _read_version(meta, end_v)
     except (OSError, ValueError):
-        return None
+        # 快照缺失/损坏/校验失败：占位条目保数量一致，前端显缺失文案
+        return _round_missing_entry(meta, key, start_v, end_v, in_round)
     info = _diff_stats(old_text, new_text, display)
     old_exists = bool(start_v.get("exists", old_text != "")) if start_v is not None else False
     new_exists = bool(end_v.get("exists", new_text != ""))

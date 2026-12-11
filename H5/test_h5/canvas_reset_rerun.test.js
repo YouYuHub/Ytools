@@ -153,3 +153,17 @@ test("全屏在 DOM 操作中丢失时重置/停止重新进入", async (t) => {
   assert.equal(h.calls.fullscreen, 2, "停止应恢复全屏");
   assert.equal(h.block.dataset.canvasState, "idle");
 });
+
+test("停止后再点运行免二次确认（canvasApproved 记忆，全屏内不弹框）", async (t) => {
+  const h = harness();
+  t.after(h.close);
+  h.click("run");
+  assert.equal(h.calls.confirm, 1);
+  assert.equal(h.block.dataset.canvasApproved, "1");
+  h.click("run"); // 停止
+  assert.equal(h.block.dataset.canvasState, "idle");
+  h.click("run"); // 重跑：不再确认
+  assert.equal(h.calls.confirm, 1, "二次运行不应再弹确认框");
+  assert.equal(h.block.dataset.canvasState, "running");
+  assert.ok(h.frame(), "应重建沙箱 iframe");
+});

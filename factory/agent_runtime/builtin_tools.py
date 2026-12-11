@@ -1925,7 +1925,7 @@ def execute_read_document(
 # 工具由用户提供，无内容安全边界（本地/网络来源不做白名单拦截）；
 # 用户授权确认逻辑后续接入：register_media_source 的 source_type 字段
 # 已预留来源审计信息，届时在 load_any_media_model_part 入口挂确认钩子。
-# 规模规则沿用上传链路：单次最多 5 个；图片超过 2MB（或显式传 quality）
+# 规模规则沿用上传链路：单次最多 6 个；图片超过 2MB（或显式传 quality）
 # 自动降采样为 JPEG 缩略图（长边 1568，质量按 quality 参数，默认 85）；
 # 视觉 API 拒绝的格式自动转换后再注入（静图 gif/bmp/ico/tif/tiff → PNG，
 # 动图 gif → H.264 MP4；ffmpeg 定位回退 imageio-ffmpeg 包内置二进制，
@@ -1933,7 +1933,7 @@ def execute_read_document(
 # 静图类 30MB、动图 gif 与视频类 600MB、音频 20MB
 # （网络直链下载转换上限同口径：gif 600MB / 其他 30MB；超限直接拒绝）。
 
-READ_MEDIA_MAX_ITEMS = 5
+READ_MEDIA_MAX_ITEMS = 6
 _READ_MEDIA_QUALITY_MIN = 50
 _READ_MEDIA_QUALITY_MAX = 100
 
@@ -1957,7 +1957,7 @@ def build_read_media_tool_definition() -> dict[str, Any]:
         "function": {
             "name": READ_MEDIA_NAME,
             "description": (
-                "读取图片、音频或视频，供下一次模型请求查看。每轮一次，references 合并最多 5 个来源；"
+                "读取图片、音频或视频，供下一次模型请求查看。每轮一次，references 合并最多 6 个来源；"
                 "仍受模型媒体配额限制，检查 loaded/skipped。"
                 f"本地/会话视频每段最多 {max_seconds} 秒，按 video.read.end 续读；"
                 + min_note +
@@ -2733,7 +2733,7 @@ def execute_read_media(
         allowed.append(reference)
     if len(allowed) > READ_MEDIA_MAX_ITEMS:
         for reference in allowed[READ_MEDIA_MAX_ITEMS:]:
-            skipped.append({"reference": reference, "reason": "limit_5_per_round"})
+            skipped.append({"reference": reference, "reason": "limit_6_per_round"})
         allowed = allowed[:READ_MEDIA_MAX_ITEMS]
     loaded_items: list[dict[str, Any]] = []
     media_limits = dict(media_limits or {})
@@ -2744,7 +2744,14 @@ def execute_read_media(
         probe_only = start_time is not None and end_time is not None and start_time == end_time
         source_name = Path(urlsplit(reference).path).name if "://" in reference else reference
         inferred_kind = file_memory.media_kind(source_name)
-        if not probe_only and inferred_kind and (
+        # 视频拼图不占 video 配额：显式取帧（frame_times/frame_step）实际注入的是
+        # image 拼图；messages/responses 下视频必降级为拼图（无原生 video part）。
+        # 两种情况都跳过 video 预检，后检按实际 kind（image）计数。
+        frame_sheet = inferred_kind == "video" and (
+            frame_times is not None or frame_step is not None
+            or api_type in {"messages", "responses"}
+        )
+        if not probe_only and inferred_kind and not frame_sheet and (
             (inferred_kind in media_limits and kind_counts.get(inferred_kind, 0) >= media_limits[inferred_kind])
             or ("total" in media_limits and sum(kind_counts.values()) >= media_limits["total"])
         ):

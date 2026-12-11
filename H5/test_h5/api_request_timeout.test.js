@@ -94,6 +94,7 @@ test("fileRoundDiff/fileRoundsTouched 接通超时链路", async t => {
   assert.equal(calls.length, 2);
   assert.ok(calls.every(c => c.options && c.options.signal), "带超时请求应附带 AbortSignal");
   assert.match(calls[0].url, /round_diff\?session_id=s&round=1/);
+  assert.ok(calls.every(c => c.options && c.options.priority === "high"), "diff 请求应带高优先级（刷新洪峰期优先）");
 });
 
 test("源码约定：file_diff 读接口超时 30s", () => {

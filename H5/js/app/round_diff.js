@@ -320,6 +320,8 @@ window.App = window.App || {};
     function buildBlock(round) {
         const block = el("details", "round-diff-inline");
         block.setAttribute("data-round", String(round));
+        // 闭包轮号镜像：data-round 可能被外部 DOM 手术串改，复用时比对自愈
+        block._roundDiffRound = String(round);
         const head = el("summary", "round-diff-inline-head");
         head.innerHTML = '<svg class="icon diff-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>';
         head.appendChild(el("span", "round-diff-inline-title", "文件变更"));
@@ -723,12 +725,18 @@ window.App = window.App || {};
             renderBodyState(block, "加载组件缺失");
             return;
         }
+        const sid = state.sessionId;
+        if (!sid) {
+            // 刷新恢复期会话未就绪：不发空会话请求（后端返回空结果会污染缓存并显“无改动”），
+            // 会话就绪后块重建/用户重展时再加载
+            renderBodyState(block, "会话加载中…");
+            return;
+        }
         loadInflight[key] = true;
         loadStartedAt[key] = Date.now();
         const epoch = cacheEpoch;
         if (!cached || cached.sid !== state.sessionId)
             renderBodyState(block, "加载中…");
-        const sid = state.sessionId;
         const fetchStart = (typeof performance !== "undefined" && performance.now) ? performance.now() : 0;
         let promise = null;
         try {
@@ -881,6 +889,12 @@ window.App = window.App || {};
             // 同轮重复块清理（窗口恢复曾把游离旧块补回，与新建块并存）：只留首个
             for (let i = 1; i < list.length; i++)
                 list[i].remove();
+            // 闭包/属性分裂自愈：data-round 被外部串改后与 toggle 闭包不一致，
+            // 复用会导致请求旧轮/渲染错位，直接重建（新闭包与属性一致）。
+            if (block && block._roundDiffRound != null && String(block._roundDiffRound) !== String(r)) {
+                block.remove();
+                block = null;
+            }
             if (!block) {
                 block = buildBlock(r);
                 anchor.parentNode.insertBefore(block, anchor.nextSibling);

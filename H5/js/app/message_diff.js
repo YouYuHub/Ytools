@@ -60,6 +60,8 @@
     //（Token.stringify 自身不转义字符串内容，漏 encode 会把 <script> 裸注入）。
     // 超长单行（压缩产物）跳过高亮：Prism 正则在万字符行上可能灾难回溯卡死主线程。
     const DIFF_HIGHLIGHT_MAX_LINE = 2000;
+    // 超多行整块跳过高亮：逐行 Prism 在千行级会卡主线程（行号/增删着色不受影响）。
+    const DIFF_HIGHLIGHT_MAX_LINES = 1000;
     function highlightDiffLine(text, lang) {
         const PrismNs = window.Prism;
         if (!PrismNs || !PrismNs.languages || !PrismNs.languages[lang])
@@ -134,6 +136,9 @@
         else if (skipped === "unchanged") {
             stats.appendChild(el("span", "diff-num", "内容无变化"));
         }
+        else if (skipped === "missing") {
+            stats.appendChild(el("span", "diff-num", "快照缺失，无法显示 diff"));
+        }
         else if (skipped === "file_too_large") {
             stats.appendChild(el("span", "diff-num", "文件过大，跳过 diff"));
         }
@@ -148,6 +153,7 @@
             const lineLang = inferDiffFileLang(diffObj, text);
             const pre = el("pre", "diff-code" + (lineLang ? " language-" + lineLang : ""));
             const lines = text.split("\n");
+            const skipHighlight = lines.length > DIFF_HIGHLIGHT_MAX_LINES;
             let oldNo = 0;
             let newNo = 0;
             lines.forEach(function (line, index) {
@@ -177,7 +183,7 @@
                 row.appendChild(el("span", "diff-sign", kind === " " ? "" : kind));
                 const cell = el("span", "diff-text");
                 const content = line.slice(1);
-                if (lineLang) {
+                if (lineLang && !skipHighlight) {
                     const html = highlightDiffLine(content, lineLang);
                     if (html != null) {
                         cell.innerHTML = html; // Prism Token.stringify 输出已转义，安全

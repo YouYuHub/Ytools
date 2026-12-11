@@ -523,7 +523,7 @@ class SubAgentRunner:
         # pending_parts 为 (reference, quality, start_time, end_time) 坐标，
         # 工具结果统一处理后现场加载 base64 部件注入为 user 消息（仅内存，
         # 不落盘）；视频区间读取的坐标含区间；injected_refs 防重复读取
-        # （键带区间：同视频不同区间是新的读取）；滚动窗口只保留最近 5 个
+        # （键带区间：同视频不同区间是新的读取）；滚动窗口只保留最近 6 个
         self.read_media_pending_parts: list[tuple[str, Any, Any, Any, str]] = []
         self._loaded_media_parts = {}
         self.read_media_injected_refs: set[str] = set()
@@ -1474,9 +1474,9 @@ class SubAgentRunner:
                         for item in (read_media_result.get("loaded") or [])
                         if item.get("reference")
                     ])
-                    if len(self.read_media_pending_parts) > 5:
-                        evicted = self.read_media_pending_parts[:-5]
-                        self.read_media_pending_parts = self.read_media_pending_parts[-5:]
+                    if len(self.read_media_pending_parts) > 6:
+                        evicted = self.read_media_pending_parts[:-6]
+                        self.read_media_pending_parts = self.read_media_pending_parts[-6:]
                         self.read_media_injected_refs.difference_update(item[4] for item in evicted)
                         for item in evicted:
                             self._loaded_media_parts.pop(item[4], None)

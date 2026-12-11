@@ -346,10 +346,13 @@
     // ready 握手完成（onCanvasMessage 收到 canvas-ready 后 post 源码）。
     // needConfirm=true 仅用于用户首次点「运行」；重置复用同一源码重跑时
     // 跳过二次确认（同一代码已获同意，且确认框会打断全屏内的重置操作）。
+    // 批准后记 canvasApproved，停止/完成后再点运行也不二次确认
+    // （确认框在全屏中会直接退出全屏；首跑确认门保留）。
     function startCanvasRun(block, needConfirm) {
-        if (needConfirm && !window.confirm("在该沙箱中运行此 Canvas 脚本？\n（脚本在隔离 iframe 中执行，无法访问本页数据，但请注意其绘制/计算内容）")) {
+        if (needConfirm && !block.dataset.canvasApproved && !window.confirm("在该沙箱中运行此 Canvas 脚本？\n（脚本在隔离 iframe 中执行，无法访问本页数据，但请注意其绘制/计算内容）")) {
             return false;
         }
+        block.dataset.canvasApproved = "1";
         const view = block.querySelector(".md-canvas-view");
         if (!view)
             return false;

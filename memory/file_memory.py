@@ -2617,13 +2617,10 @@ def resolve_media_content_parts(
                 if vision_enabled is False:
                     # 无视觉：不抽帧，落到下方统一占位逻辑（与图片同口径，只留引用）
                     pass
-                elif isinstance(media_limits, dict) and media_limits.get("video") == 0:
-                    # 配额显式禁用视频：绝不转帧拼图绕过（与工具层预检同口径）
-                    resolved_parts.append({"type": "text", "text": (
-                        f"[未发送附件（视频）：{media_part_display_name(part) or '视频文件'}。"
-                        f"供应商配额禁止视频（video: 0），请更换模型或调整配置。]")})
-                    continue
                 else:
+                    # 有视觉转帧拼图（单图）：拼图是 image 部件，不受 video 配额约束
+                    # （video: 0 禁的是原生 video part；拼图受 image 配额约束，由
+                    # 发送前 limit_media_messages 按实际类型计数）。
                     video_ref = part.get("video_url") or {}
                     video_url = video_ref.get("url") if isinstance(video_ref, dict) else None
                     if _is_media_reference(video_url):
@@ -2757,7 +2754,8 @@ def resolve_message_media_refs(
 
     vision_enabled=False 时媒体部件不解析为 base64，替换为文本占位（见
     resolve_media_content_parts）；vision_enabled=None 视为 True（兼容默认）。
-    media_limits 透传供应商配额（video: 0 时视频不转帧拼图，直接配额拒收）。
+    media_limits 透传供应商配额（video: 0 仅禁原生 video part；帧拼图是 image
+    部件，不受 video 配额约束，改受 image 配额约束）。
     返回未成功解析的引用列表；单个解析异常不影响其余部件。
     """
     unresolved_all: list[str] = []

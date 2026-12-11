@@ -259,16 +259,19 @@ def test_resolve_responses_video_frames_label():
     assert "Responses" in resolved[0]["text"]
 
 
-def test_resolve_video_zero_quota_never_converts_to_frames():
-    saved = fm.save_session_media(TEST_SESSION, "banned.mp4", b"\x00" * 64)
+@requires_ffmpeg
+def test_resolve_video_zero_quota_still_converts_to_frames():
+    # video: 0 仅禁原生 video part；拼图是 image 部件，不受约束（改受 image 配额约束）
+    src = _make_test_mp4("allowed.mp4")
+    saved = fm.save_session_media(TEST_SESSION, "allowed.mp4", src.read_bytes())
     content = [{"type": "video_url", "video_url": {"url": saved["media_ref"]}}]
     resolved, unresolved = fm.resolve_media_content_parts(
         TEST_SESSION, content, vision_enabled=True, api_type="messages",
         media_limits={"video": 0})
     assert unresolved == []
-    assert len(resolved) == 1
-    assert "（视频）" in resolved[0]["text"] and "video: 0" in resolved[0]["text"]
-    assert saved["stored_name"] in resolved[0]["text"]
+    assert len(resolved) == 2  # caption + 拼图
+    assert resolved[1]["type"] == "image_url"
+    assert resolved[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
 
 
 def test_resolve_completions_video_passthrough_unchanged():

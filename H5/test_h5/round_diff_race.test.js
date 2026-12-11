@@ -165,3 +165,21 @@ test('同轮重复块：请求失败时展开的块显错而不是静默卡住',
   assert.ok(retry, '展开的块应显错并给出重试按钮');
   assert.match(h.bodyOf(live).textContent, /net down/, '应显示错误原因');
 });
+
+test('刷新恢复期会话未就绪：不发空会话请求，不污染缓存', async () => {
+  const h = harness();
+  await h.tick(); await h.tick();
+  h.App.state.sessionId = '';
+  const live = h.block();
+  h.expand(live);
+  await h.tick(); await h.tick();
+  assert.equal(h.calls.diff, 0, '空会话不应发请求');
+  assert.match(h.bodyOf(live).textContent, /会话加载中/, '应显示会话加载中占位');
+  // 会话就绪后重展正常加载
+  h.App.state.sessionId = 's1';
+  live.open = false;
+  h.expand(live);
+  await h.tick(); await h.tick();
+  assert.equal(h.calls.diff, 1);
+  assert.match(h.bodyOf(live).textContent, /files=1/);
+});

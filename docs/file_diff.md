@@ -463,6 +463,36 @@ V2.0 已实现：版本链存储 / 10 个 REST 接口 / 编辑器（diff 视图 
 
 回归：`H5/test_h5/round_diff_race.test.js` +2 项（重复块渲染/显错落到展开块），新增 `H5/test_h5/round_diff_renumber.test.js` 4 项（旧块清除与新编号重建 / 旧世代响应丢弃 / 确认态平移 / 展开记忆平移与恢复）。
 
+**V2.9.4 追加（2026-12-11，单轮汇总间歇性加载慢：锁外计算 + 单遍定位 + 大 diff 渲染降级）**：
+
+现象：少量改动的轮次有时展开也很慢。实测无竞争小轮仅 26-90ms（difflib/快照/锁竞争单项均非主因），慢只发生在任务运行时——旧 `round_diff` 全程持有跨进程会话锁做 IO+difflib，与模型写链双向互堵。
+
+修复（`memory/file_history.py`）：①锁内只做轻量读（索引+meta+指纹+查缓存），快照读取与 difflib 移出锁（快照不可变，锁外读与锁内定位一致）；②存入缓存前二次验证指纹，计算期间有新写入则放弃存储（防旧结果覆盖新缓存，安全方向）；③新增 `_round_span` 单遍定位起止版本（原指纹+diff 各扫 2 遍 versions，现每文件 1 遍），`_round_file_diff` 拆为定位+`_round_file_entry` 计算；④清理历史重复定义的 `_round_net_effect`/`_version_exists`（逻辑等价，留一份）。
+
+前端（`H5/src/app/message_diff.ts`）：单文件 diff 超 1000 行整块跳过 Prism（逐行高亮在千行级卡主线程；行号/增删着色不变，与既有 2000 字符单行守卫互补）。
+
+回归：`test/test_file_history.py` +3 项（span 单遍等价 / 拆分等价 / 写后不污染缓存），`H5/test_h5/message_diff.test.js` +1 项（超千行零 Prism 调用、行数着色正确）。
+
+**V2.9.5 追加（2026-12-11，展开前后统计不一致 + 刷新后首次展开空白）**：
+
+现象（录屏复现）：①展开前头部“N 个文件·M 次修改”与展开后文件数对不上；②刷新后第一次点击展开空白/无内容，多次点击才显示。
+
+根因 1（后端，与口径无关）：`_round_file_diff` 在快照缺失/损坏/校验失败时 `return None` 静默丢条目，而 `rounds_touched` 计数含该文件 → 展开后文件数 < 展开前。同理索引脏（索引记了触碰但 meta 无本轮版本）也被静默跳过。修复：缺失改返回 `diff_skipped="missing"` 占位条目（+0/-0，不影响行数求和），前端显“快照缺失，无法显示 diff”；transient 仍剔除（索引端已剔除，口径一致）。
+
+根因 2（前端，刷新恢复竞态）：`ensureLoaded` 无会话守卫，刷新恢复期 `state.sessionId` 为空时请求打到空会话 → 后端返回空结果 → 前端缓存并渲染“本轮无文件改动”；用户收起重展时缓存失配才重新请求，看起来像“多次点击才显示”。修复：`ensureLoaded` 在空会话时不发请求、显“会话加载中…”，会话就绪后块重建/重展时正常加载；且空会话不占单飞守卫、不污染缓存。
+
+回归：`test/test_file_history.py` +2 项（快照缺失占位 / 索引脏占位），`H5/test_h5/round_diff_race.test.js` +1 项（空会话零请求、就绪后正常），`H5/test_h5/message_diff.test.js` +1 项（missing 文案）。
+
+**V2.9.6 追加（2026-12-11，历史回放打标串改汇总块轮号致闭包/属性分裂）**：
+
+现象（录屏四步复现）：刷新后某轮块折叠时显示别轮计数（如 data-round=3 的块显示“1个文件·3次修改”是对的，但点开后变“9个文件·15次修改”+ 永久转圈；切窗口回来显示别轮内容；折叠重展才正常）。
+
+根因（前端）：`messages_history.ts` 的 `renderRecords/doRenderBatch` 在渲染一条记录后，把期间新增的**全部**子节点打上该记录轮号；而 `renderOneRecord` 期间用户气泡挂载会触发 `roundDiff.syncBlocks()` 建汇总块 → 刚建的块（data-round=2、闭包=2）被改成 data-round=3，闭包还是 2。后果连锁：①点击时 toggle 闭包 paintHead 显示第 2 轮 touched；②请求 round=2 成功后 `collectRoundBlocks` 按 data-round=2 找不到块（块属性是 3）→ 不渲染 → 永久转圈；③切窗口触发 `updateInlineBlocks` 按 data-round=3 重刷 → 显示第 3 轮内容。
+
+修复：①打标循环跳过 `.round-diff-inline`（派生视图自带轮号，与 repaint 派生头排除同口径）；②双保险：`buildBlock` 记录 `_roundDiffRound` 闭包镜像，`updateInlineBlocks` 复用块时比对，不一致直接重建（新闭包与属性一致）。
+
+回归：`H5/test_h5/round_diff_inline.test.js` +2 项（分裂块自愈重建且请求正确轮号 / 打标跳过源码约定）。
+
 ## 10. 多文件补丁展示与失败回执（2026-10-23）
 
 复核了更新时间为 17:02:34 的项目会话及当下实现，确认 `apply_patch` 缺少可视 diff、标题文件标签、逐文件增删行数和醒目的回滚失败提示；另修复 unified diff 中以 `++` / `--` 开头的源码行被误认为文件头，导致统计和显示错误。
