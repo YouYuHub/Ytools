@@ -97,6 +97,33 @@
             btn.setAttribute("aria-expanded", "false");
         });
     }
+    // 表格全屏（与 SVG/Mermaid 控件同款模式：全屏块元素自身；Esc 或再点退出）
+    function toggleTableFullscreen(block) {
+        if (document.fullscreenElement === block) {
+            document.exitFullscreen();
+            return;
+        }
+        if (!document.fullscreenEnabled) {
+            App.toast("当前环境不支持全屏显示");
+            return;
+        }
+        block.requestFullscreen().catch(function (err) {
+            App.toast("进入全屏失败：" + (err && err.message || err));
+        });
+    }
+    // fullscreenchange 统一刷新全屏按钮文案（Esc 退出时同步回「全屏」）
+    function syncTableFullscreenButtons() {
+        const fsEl = document.fullscreenElement;
+        document.querySelectorAll(".md-table-block").forEach(function (block) {
+            const btn = block.querySelector('[data-table-action="fullscreen"]');
+            if (!btn || btn.disabled)
+                return;
+            const active = fsEl === block;
+            btn.textContent = active ? "退出全屏" : "全屏";
+            btn.title = active ? "退出全屏（Esc）" : "全屏查看（Esc 退出）";
+        });
+    }
+    document.addEventListener("fullscreenchange", syncTableFullscreenButtons);
     // 表格操作按钮（事件委托：markdown 渲染会重建节点）
     // 监听挂在 document 而非 chatInner：md 表格不只在主聊天区渲染，Skills 提示词
     // 预览、任务模板预览等模态框里的 Markdown.render 也会生成同一套按钮。挂在
@@ -145,6 +172,10 @@
         if (!table && !rawMarkdown)
             return;
         const action = target.dataset.tableAction;
+        if (action === "fullscreen") {
+            toggleTableFullscreen(block);
+            return;
+        }
         const original = target.textContent;
         target.disabled = true;
         target.textContent = "…";

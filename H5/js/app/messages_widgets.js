@@ -232,7 +232,7 @@
         return block && document.fullscreenElement === block;
     }
     function fullbarHead(block) {
-        return block && block.querySelector(".md-svg-head, .media-preview-head");
+        return block && block.querySelector(".md-svg-head, .media-preview-head, .md-table-actions");
     }
     function fullbarShow(block) {
         if (!fullbarLive(block))
@@ -269,7 +269,8 @@
         const fsEl = document.fullscreenElement;
         fullbarTeardown();
         if (fsEl && fsEl.classList &&
-            (fsEl.classList.contains("md-svg-block") || fsEl.classList.contains("media-preview-dialog"))) {
+            (fsEl.classList.contains("md-svg-block") || fsEl.classList.contains("media-preview-dialog") ||
+                fsEl.classList.contains("md-table-block"))) {
             fullbarBlock = fsEl;
             // 默认隐藏：进全屏不点亮、不挂计时器（浏览器自带 Esc 提示已告知退出
             // 方式）；鼠标到顶部热区/头栏聚焦/触摸顶部时才显示。

@@ -2651,6 +2651,86 @@ html[data-theme="dark"] {
   opacity: 1;
 }
 
+// 无 hover 设备（手机/平板）：操作按钮无法靠 hover 唤出，改为表格后独立一行常显
+@media (hover: none) {
+  .md-table-actions {
+    position: static;
+    opacity: 1;
+    justify-content: flex-end;
+    margin-top: 6px;
+  }
+}
+
+// 窄屏双保险：竖屏手机无论 hover 上报如何，按钮都在表格下方独占一行
+@container main-area (max-width: 420px) {
+  .md-table-actions {
+    position: static;
+    opacity: 1;
+    justify-content: flex-end;
+    margin-top: 6px;
+  }
+}
+
+// 表格全屏：块元素自身全屏（与 SVG/Mermaid 控件同款模式），滚动区铺满视口；
+// 表格保持内容定宽 + 双向滚动，列多时横滑查看，字号锁定桌面默认不收缩。
+.md-table-block:fullscreen {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 16px;
+  background: var(--bg);
+  overflow: hidden;
+
+  .md-table-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    // 内容不足一屏时垂直居中：margin auto 安全居中（超高滚动不裁顶，
+    // 比 justify-content:center 保险）
+    display: flex;
+    flex-direction: column;
+
+    table {
+      font-size: 14px;
+      margin-top: auto;
+      margin-bottom: auto;
+    }
+
+    th,
+    td {
+      padding: 7px 12px;
+    }
+  }
+
+  // 宽屏：按钮默认隐藏不挡表格，由 JS fullbar 控 .is-bar-visible 显示
+  // （YouTube 口径：顶部热区/移动点亮，静止 2.2s 自动藏，与 svg 同款，见 messages_widgets）
+  .md-table-actions {
+    position: absolute;
+    opacity: 0;
+    transition: opacity 0.18s ease;
+  }
+
+  &.is-bar-visible .md-table-actions {
+    opacity: 1;
+  }
+}
+
+// 无 hover 设备全屏：按钮放底部独占一行，同样走 fullbar 自动隐藏
+// （隐藏时 display:none 让出内容区，显示时 flex；与 svg 头栏悬浮口径对齐显示时机）
+@media (hover: none) {
+  .md-table-block:fullscreen .md-table-actions {
+    position: static;
+    display: none;
+    justify-content: flex-end;
+    margin-top: 12px;
+  }
+
+  .md-table-block:fullscreen.is-bar-visible .md-table-actions {
+    display: flex;
+    opacity: 1;
+  }
+}
+
 .md-table-btn {
   padding: 3px 10px;
   border: 1px solid var(--border-strong);

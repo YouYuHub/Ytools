@@ -5,7 +5,7 @@
  * 2) 内建类型/内建函数（str/set/list/dict/enumerate/print…）→ builtin（VSCode 青绿），
  *    并移除 python 自带的 py2 遗留 builtin 长名单
  * 3) None → constant（蓝）；True/False 保留 boolean 规则（同为蓝）
- * 4) 模块级全大写常量（UPPER_CASE）→ caps-constant（蓝）
+ * 4) 模块级全大写常量（UPPER_CASE，2 字符起；单字符 A/B/C 不算）→ caps-constant（紫，区别于关键字蓝）
  * 5) 类名：import 引入名 + PascalCase 兜底 → class-name（class 定义着色由原
  *    class-name 规则负责）
  * 按 VS Code 语义不染色：变量/参数/赋值目标/for 迭代变量 = 默认前景色。
@@ -52,10 +52,11 @@
   });
 
   // 3) 全大写常量：插到 class-name 之前（= function 之后，不干扰 def 函数名的
-  //    lookbehind 匹配；全大写 def 名被 caps 先切走的场景罕见，可接受）
+  //    lookbehind 匹配；全大写 def 名被 caps 先切走的场景罕见，可接受）。
+  //    2 字符起算（NUMBER/ENV_VAR/PI 命中），单字符 A/B/C 不算（多为循环变量）。
   Prism.languages.insertBefore("python", "class-name", {
     "caps-constant": {
-      pattern: /\b[A-Z][A-Z0-9_]{2,}\b/,
+      pattern: /\b[A-Z][A-Z0-9_]+\b/,
       alias: "constant"
     }
   });

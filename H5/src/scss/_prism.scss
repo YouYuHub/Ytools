@@ -17,6 +17,7 @@
   --prism-number: #0550ae;
   --prism-boolean: #0550ae;
   --prism-constant: #0550ae;
+  --prism-caps: #5a4ae0;
   --prism-function: #8250df;
   --prism-macro: #8250df;
   --prism-class: #953800;
@@ -47,6 +48,7 @@ html[data-theme="dark"] {
   --prism-number: #79c0ff;
   --prism-boolean: #79c0ff;
   --prism-constant: #79c0ff;
+  --prism-caps: #beb7ff;
   --prism-function: #d2a8ff;
   --prism-macro: #d2a8ff;
   --prism-class: #ffa657;
@@ -150,10 +152,14 @@ html[data-theme="dark"] {
   color: var(--prism-variable);
 }
 
-// 常量（全大写等 readonly 值）
-.token.constant,
-.token.caps-constant {
+// 常量（None 等 readonly 值）
+.token.constant {
   color: var(--prism-constant);
+}
+
+// 全大写常量（Python UPPER_CASE）：紫色，区别于关键字蓝
+.token.caps-constant {
+  color: var(--prism-caps);
 }
 
 .token.tag {
@@ -190,8 +196,9 @@ html[data-theme="dark"] {
 //   Web/配置文件 → VS Code（Light+ / Dark+）：js/ts/css/html/less/scss/sass/qml/qss/
 //     json/makefile/docker/yaml/ini(env)/gitignore(ignore)/cmake；qss 复用 css 语法
 //   Python       → VS Code（Light+ / Dark Modern，与编辑器内 Python 视图一致）：
-//     keyword #0000ff/#d7ba7d、内建类型+None 青绿、全大写常量蓝、函数名默认前景、
-//     变量/参数浅蓝（深色）、docstring=注释色
+//     keyword 浅色 #0033b3（深蓝：#0070c0 偏浅再加深，不用纯蓝 #0000ff）、
+//     内建类型+None 青绿、全大写常量紫（区别于关键字蓝）、
+//     函数名默认前景、变量/参数浅蓝（深色）、docstring=注释色
 //   Java         → IntelliJ（Light / Darcula，PyCharm 同源）
 //   C / C++      → Visual Studio（Light / Dark）
 // 选择器同时覆盖普通代码块（code.language-x）、diff 行内语法
@@ -276,12 +283,13 @@ html[data-theme="dark"] {
 
 // --- Python（VS Code 口径：Light+ / Dark Modern，与编辑器内 Python 视图一致） ---
 @include language-palette("python") {
-  --prism-keyword: #0000ff;
+  --prism-keyword: #0033b3;
   --prism-string: #a31515;
   --prism-attr-value: #a31515;
   --prism-number: #098658;
-  --prism-boolean: #0000ff;
-  --prism-constant: #0000ff;
+  --prism-boolean: #0033b3;
+  --prism-constant: #0033b3;
+  --prism-caps: #5a4ae0;
   --prism-docstring: #0000ff;
   --prism-function: #795e26;
   --prism-class: #267f99;
@@ -312,7 +320,7 @@ html[data-theme="dark"] {
   }
 }
 
-// --- Python Dark Modern（截图口径：关键字/None/常量蓝、内建类型青绿、
+// --- Python Dark Modern（截图口径：关键字/None 蓝、常量紫、内建类型青绿、
 //     docstring 绿、函数名与变量默认前景、decorator 黄） ---
 html[data-theme="dark"] {
   @include language-palette("python") {
@@ -322,6 +330,7 @@ html[data-theme="dark"] {
     --prism-number: #b5cea8;
     --prism-boolean: #569cd6;
     --prism-constant: #569cd6;
+  --prism-caps: #beb7ff;
     --prism-docstring: #e9bd6f;
     --prism-function: #d4d4d4;
     --prism-class: #4ec9b0;
@@ -336,12 +345,12 @@ html[data-theme="dark"] {
 
 // --- Visual Studio Light（c / cpp / csharp） ---
 @include language-palette("c" "cpp" "csharp") {
-  --prism-keyword: #0000ff;
+  --prism-keyword: #0033b3;
   --prism-directive: #0000ff;
   --prism-string: #a31515;
   --prism-attr-value: #a31515;
   --prism-number: #098658;
-  --prism-boolean: #0000ff;
+  --prism-boolean: #0033b3;
   --prism-function: #795e26;
   --prism-macro: #800080;
   --prism-class: #2b91af;

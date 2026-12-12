@@ -342,6 +342,18 @@ test("render: 块级公式 $$…$$ 独立成段", function () {
   assert.ok(html.includes("\\int_0^\\infty"), html);
 });
 
+test("render: 单字母 $x$/$N$ 认作行内公式，价格/缩写不认", function () {
+  for (const tex of ["$x$", "$N$", "$n$"]) {
+    const html = Markdown.render("总体（全部 " + tex + " 个数据）");
+    assert.ok(html.includes("md-math-inline"), tex + " 应渲染: " + html);
+  }
+  // 价格与多字母缩写保持原文（不渲染、不吞分隔符）
+  for (const src of ["价格 $5 … $8", "报价 $USD$", "$100 | $200"]) {
+    const html = Markdown.render(src);
+    assert.ok(!html.includes("md-math"), src + " 不应渲染: " + html);
+  }
+});
+
 test("render: \\(…\\) 与 \\[…\\] 定界符", function () {
   const html = Markdown.render("行内 \\(a_1+b_2\\) 与块级 \\[x=\\frac{1}{2}\\]");
   assert.ok(html.includes("md-math-inline"), html);

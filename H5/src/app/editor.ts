@@ -136,6 +136,78 @@
     }
   }
 
+  // 整块高亮上限：超大文件回退逐行（Prism 贪婪正则在大文本上可能显著变慢）
+  const BLOCK_HL_MAX_CHARS = 400000;
+
+  /**
+   * Prism 整块高亮 HTML → 按行切分（跨行 token 的 span 在换行处闭合/重开，
+   * 每行都是自闭合片段，可直接 innerHTML）。
+   * 前提：Prism 输出只含 span 开/闭标签与转义文本（无裸 <），\n 全部保留。
+   */
+  function splitHighlightedLines(html: any) {
+    const lines = [""];
+    const stack: any = [];
+    const re = /(<span class="[^"]*">|<\/span>|\n)/g;
+    let last = 0;
+    let m = null;
+    const push = function (s: any) { lines[lines.length - 1] += s; };
+    while ((m = re.exec(html)) !== null) {
+      if (m.index > last) push(html.slice(last, m.index));
+      const tok = m[0];
+      if (tok === "\n") {
+        for (let i = stack.length - 1; i >= 0; i--) push("</span>");
+        lines.push("");
+        for (const open of stack) push(open);
+      } else if (tok === "</span>") {
+        stack.pop();
+        push(tok);
+      } else {
+        stack.push(tok);
+        push(tok);
+      }
+      last = m.index + tok.length;
+    }
+    if (last < html.length) push(html.slice(last));
+    return lines;
+  }
+
+  /**
+   * 全文整块高亮 → {src, html}（行数组，src[i] 为原文行、html[i] 为对应高亮片段）。
+   * 跨行结构（三引号 docstring/多行注释）整体着色；超限/异常返回 null（调用方逐行回退）。
+   */
+  function highlightBlock(text: any, lang: any) {
+    if (!prismReady(lang)) return null;
+    if (typeof text !== "string" || text.length > BLOCK_HL_MAX_CHARS) return null;
+    try {
+      const tokens = Prism.tokenize(text, Prism.languages[lang]);
+      const html = Prism.Token.stringify(Prism.util.encode(tokens), lang);
+      const src = text.split("\n");
+      const out = splitHighlightedLines(html);
+      if (out.length !== src.length) return null; // 行数错位则整体弃用
+      return { src: src, html: out };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /**
+   * 取整块预计算的高亮（文本一致性自校验：预计算行原文必须等于当前行文本，
+   * 结构编辑致行号错位时自动失配回退，无需失效逻辑）。
+   */
+  function cleanHlFor(row: any, value: any) {
+    if (value === "") return null; // 空行无高亮价值（调用方按原逻辑占位）
+    if (row.kind === "del") {
+      if (!st.baseHl || row.oldNo == null) return null;
+      const i = row.oldNo - 1;
+      if (st.baseHl.src[i] !== value) return null;
+      return st.baseHl.html[i] || null;
+    }
+    if (!st.curHl || row.newNo == null) return null;
+    const i = row.newNo - 1;
+    if (st.curHl.src[i] !== value) return null;
+    return st.curHl.html[i] || null;
+  }
+
   function fileNameOf(displayPath: any) {
     const parts = String(displayPath || "").split(/[\\/]/);
     return parts[parts.length - 1] || displayPath;
@@ -185,8 +257,19 @@
         // 操作前的全文（结构编辑的脏状态恢复基点：Ctrl+Z / 撤销结构操作）
         dirtySnapshot: null,
         scrollTop: dom.body.scrollTop,
+        // 整块高亮预计算（跨行 docstring/注释整体着色；失配自动逐行回退）
+        curHl: highlightBlock(currentText, langOf(content.display_path || content.path)),
+        baseHl: null,
       };
       render();
+      // 删除行来自基线版本：有 del 行才拉基线全文做整块高亮，到后补刷 del 行
+      if (!view.truncated && !view.diff_skipped && st.rows.some(function (r: any) { return r.kind === "del"; })) {
+        API.fileContent(sessionId, fileKey, view.baseline_v).then(function (base: any) {
+          const baseText = (base.content || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+          st.baseHl = highlightBlock(baseText, st.lang);
+          if (st.baseHl) refreshDelHl();
+        }).catch(function () { /* 基线拉取失败：del 行保持逐行高亮 */ });
+      }
       dom.body.scrollTop = st.scrollTop;   // 重载后尽量保持阅读位置
     }).catch(function(err: any) {
       dom.loading.textContent = "加载失败：" + err.message + "（请确认后端服务与 key 参数）";
@@ -462,13 +545,15 @@
     row.lineEl = line;
 
     if (row.kind === "del") {
-      // 删除行只读：同样做行内语法高亮（与聊天代码块同一套调色板），失败回退纯文本
+      // 删除行只读：优先整块预计算（基线全文口径），未就绪/失配逐行回退
       const text = el("span", "eh-text");
       const src = row.text === "" ? " " : row.text;
-      const html = highlight(src, st.lang);
+      const clean = row.text === "" ? null : cleanHlFor(row, row.text);
+      const html = clean != null ? clean : highlight(src, st.lang);
       if (html != null) text.innerHTML = html;
       else text.textContent = src;
       line.appendChild(text);
+      row.textEl = text; // 基线整块高亮到后补刷用
       return line;
     }
     // ctx / add：可编辑 overlay（高亮层 + 透明 textarea）
@@ -481,7 +566,8 @@
     input.rows = 1;   // 单行行：测量时盒塌缩到 1 行而非默认 rows=2 的两行
     input.value = row.text;
     const paint = function () {
-      const html = highlight(input.value, st.lang);
+      const clean = cleanHlFor(row, input.value);
+      const html = clean != null ? clean : highlight(input.value, st.lang);
       if (html != null) hl.innerHTML = html;
       else hl.textContent = input.value;
       syncHeight(input, hl, cell);
@@ -523,6 +609,16 @@
     // 此刻行尚未插入文档（脱离布局），首测行高不可信——入队待插入后复测
     queueHeightSync(row);
     return line;
+  }
+
+  /** 基线整块高亮到达后补刷所有删除行（文本一致才换，失配保持逐行结果）。 */
+  function refreshDelHl() {
+    if (!st || !st.baseHl) return;
+    for (const row of st.rows) {
+      if (row.kind !== "del" || !row.textEl || row.text === "") continue;
+      const clean = cleanHlFor(row, row.text);
+      if (clean != null) row.textEl.innerHTML = clean;
+    }
   }
 
     /** 让高亮层跟随输入行数撑高（textarea 自动行高）。 */

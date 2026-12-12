@@ -49,13 +49,15 @@
       if (tex.includes(FENCE_PH)) return _m;
       return push(false, unescapeTagText(tex));
     });
-    // 行内 $…$：内部需含 LaTeX 特征（\命令、^、_、花括号包内容）才认作公式，
-    // 避免「两个价格 $5 … $8」被误判；tex 内不允许换行（行内公式单行）
+    // 行内 $…$：内部需含 LaTeX 特征（命令、^、_）或为单字母变量才认作公式，
+    // 避免「两个价格 $5 … $8」被误判；tex 内不允许换行（行内公式单行）。
+    // 单字母（$x$/$N$）与价格（数字开头）无交集；多字母缩写（$USD$）保守不认。
     text = text.replace(/\$([^$\n]+)\$/g, function (match: any, tex: any) {
       if (tex.includes(FENCE_PH)) return match;
       const hasCommand = /\\[a-zA-Z]+/.test(tex);
       const hasScript = /[\^_]\{?[^{}\s]/.test(tex);
-      if (!hasCommand && !hasScript) return match;
+      const isSingleLetter = /^[a-zA-Z]$/.test(tex);
+      if (!hasCommand && !hasScript && !isSingleLetter) return match;
       return push(false, unescapeTagText(tex));
     });
     return { text: text, items: items };
@@ -815,10 +817,12 @@
     });
   }
 
-  // 表格行分列：先保护行内代码段与转义竖线（\|），再按剩余的 | 切分
+  // 表格行分列：先保护行内代码段、数学公式（$…$ 与 \(…\)）与转义竖线，再按剩余的 | 切分。
+  // 公式开界要求 $ 后首字符非数字/空白（$|x|$ 保护、$100 价格不保护，否则「$100 | $200」
+  // 会被误配对吞掉列分隔符）；tex 内转义用 \\. 跳过。
   function splitTableRow(line: any): any {
     const placeholders: any[] = [];
-    const masked = line.replace(/`[^`]*`|\\\|/g, function (match: any) {
+    const masked = line.replace(/`[^`]*`|\$[^$\d\s\n](?:\\.|[^$\\\n])*\$|\\\((?:\\.|[^\\\n])+?\\\)|\\\|/g, function (match: any) {
       placeholders.push(match);
       return PH_OPEN + (placeholders.length - 1) + PH_CLOSE;
     });
@@ -861,7 +865,7 @@
     return out.join("");
   }
 
-  // 表格操作按钮组：常驻「复制」+「更多」下拉（复制 Markdown / 复制图片 / 下载 Excel）。
+  // 表格操作按钮组：常驻「复制」+「全屏」+「更多」下拉（复制 Markdown / 复制图片 / 下载 Excel）。
   // more 菜单展开/收起与点击行为在 app/messages_tables.ts 的事件委托中处理；
   // 原始 md 表格文本经 escapeHtml 后存入 data-table-raw，复制/下载时还原使用
   //（复制图片用不到 raw，保持菜单结构统一）。
@@ -870,6 +874,7 @@
     return (
       '<div class="md-table-actions">' +
       '<button class="md-table-btn" type="button" data-table-action="copy">复制</button>' +
+      '<button class="md-table-btn" type="button" data-table-action="fullscreen" title="全屏查看（Esc 退出）">全屏</button>' +
       '<div class="md-table-more">' +
       '<button class="md-table-btn md-table-more-btn" type="button" data-table-action="more"' +
       ' aria-haspopup="menu" aria-expanded="false">更多 ▾</button>' +
